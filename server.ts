@@ -609,13 +609,16 @@ function createApp() {
       ? req.body.policy
       : {}) as Record<string, unknown>;
 
-    const maxCommentLength =
-      typeof rawPolicy.maxCommentLength === 'number'
-        ? Math.min(500, Math.max(40, rawPolicy.maxCommentLength))
+    // Browser-supplied policy is untrusted. The client may tighten these
+    // baseline safeguards, but it must never be able to disable them.
+    const requestedMaxLength =
+      typeof rawPolicy.maxCommentLength === 'number' && Number.isFinite(rawPolicy.maxCommentLength)
+        ? Math.floor(rawPolicy.maxCommentLength)
         : 280;
-    const blockInsults = rawPolicy.blockInsults !== false;
-    const blockThreats = rawPolicy.blockThreats !== false;
-    const blockPersonalInfo = rawPolicy.blockPersonalInfo !== false;
+    const maxCommentLength = Math.min(280, Math.max(40, requestedMaxLength));
+    const blockInsults = true;
+    const blockThreats = true;
+    const blockPersonalInfo = true;
     const useCustomDictionary = rawPolicy.useCustomDictionary !== false;
     const autoAction = rawPolicy.autoAction === 'block' ? 'block' : 'hold';
     const customWords = Array.isArray(rawPolicy.customRestrictedWords)
