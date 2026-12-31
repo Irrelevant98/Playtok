@@ -1,11 +1,13 @@
 import React, {useState} from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
   Ban,
   Bell,
   BookOpen,
   Check,
   CheckCheck,
+  CheckCircle2,
   Clipboard,
   Clock,
   Eye,
@@ -145,6 +147,7 @@ export const AdultManagementPanel: React.FC<{isCompanion?: boolean}> = ({isCompa
     auditEvents,
     setOpenQrScannerModal,
     setMode,
+    setSection,
     showToast,
     sharedVideoShares,
     pendingIncomingVideoShares,
@@ -223,8 +226,10 @@ export const AdultManagementPanel: React.FC<{isCompanion?: boolean}> = ({isCompa
   const [mediaError, setMediaError] = useState('');
   const [mediaFilterCat, setMediaFilterCat] = useState<'All' | CuratedMediaCategory>('All');
   const [lastAddedMediaId, setLastAddedMediaId] = useState<string | null>(null);
+  const [urlPublishDirectly, setUrlPublishDirectly] = useState(true);
 
   // Direct Video Upload state (MP4 / WebM)
+  const [uploadPublishDirectly, setUploadPublishDirectly] = useState(true);
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [uploadTitle, setUploadTitle] = useState('');
   const [uploadDescription, setUploadDescription] = useState('');
