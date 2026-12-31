@@ -1071,6 +1071,9 @@ service cloud.firestore {
         && isValidMediaComment(incoming(), commentId)
         && incoming().ownerAdultUid == request.auth.uid
         && request.auth.uid in incoming().allowedAdultUids
+        // Fail closed: clients cannot publish directly. A trusted adult-review
+        // service is required before a held comment can become visible to friends.
+        && incoming().status in ['held', 'blocked']
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isVerifiedUser()
