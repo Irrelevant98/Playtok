@@ -113,10 +113,23 @@ export const CommentsBottomSheet: React.FC<CommentsBottomSheetProps> = ({
           setFeedback({tone: 'blocked', message: result.childMessage});
         }
       } else if (post) {
-        await addCommentToPost(post.postId, trimmed, replyToId, false);
-        setDraft('');
-        setReplyToId('');
-        setFeedback({tone: 'ok', message: 'Comment posted!'});
+        const result: ModerationResult = await addCommentToPost(
+          post.postId,
+          trimmed,
+          replyToId,
+          false,
+        );
+        if (result.status === 'published') {
+          setDraft('');
+          setReplyToId('');
+          setFeedback({tone: 'ok', message: result.childMessage || 'Comment posted!'});
+        } else if (result.status === 'held') {
+          setDraft('');
+          setReplyToId('');
+          setFeedback({tone: 'held', message: result.childMessage});
+        } else {
+          setFeedback({tone: 'blocked', message: result.childMessage});
+        }
       }
     } finally {
       setSubmitting(false);

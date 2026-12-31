@@ -970,6 +970,8 @@ export interface HouseholdSettings {
   quietHoursEnabled?: boolean;
   quietHoursStart?: string;
   quietHoursEnd?: string;
+  adultPasswordHash?: string;
+  adultPasswordSalt?: string;
   adultPasscodeHash?: string;
   adultPasscodeSalt?: string;
   moderationPolicy?: ModerationPolicy;
@@ -1116,7 +1118,7 @@ export function createDefaultAccessibilityPreferences(
     reducedMotion: false,
     clearIconLabels: false,
     pictureSupportedNav: false,
-    voiceDictationEnabled: true,
+    voiceDictationEnabled: false,
     updatedAtMs: Date.now(),
   };
 }
@@ -1155,7 +1157,7 @@ export function applyReadingLevelPreset(
       letterSpacing: 'relaxed',
       clearIconLabels: true,
       pictureSupportedNav: true,
-      voiceDictationEnabled: true,
+      voiceDictationEnabled: current.voiceDictationEnabled,
       updatedAtMs: now,
     };
   }
@@ -1171,7 +1173,7 @@ export function applyReadingLevelPreset(
       letterSpacing: 'normal',
       clearIconLabels: true,
       pictureSupportedNav: false,
-      voiceDictationEnabled: true,
+      voiceDictationEnabled: current.voiceDictationEnabled,
       updatedAtMs: now,
     };
   }
@@ -1187,7 +1189,7 @@ export function applyReadingLevelPreset(
       letterSpacing: 'normal',
       clearIconLabels: false,
       pictureSupportedNav: false,
-      voiceDictationEnabled: true,
+      voiceDictationEnabled: current.voiceDictationEnabled,
       updatedAtMs: now,
     };
   }

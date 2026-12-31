@@ -89,10 +89,12 @@ export const MySpaceSection: React.FC = () => {
   );
   const approvedFriendsCount = friendRequests.filter((f) => isFriendshipActive(f)).length;
   const mySharedCopies = sharedPosts.filter(
-    (p) => p.authorChildId === activeChild.childId || p.ownerAdultUid === 'local_adult',
+    (p) => p.authorChildId === activeChild.childId,
   );
   const keepsakeItems = creations.filter((c) => c.isKeepsake);
-  const sharedKeepsakes = sharedPosts.filter((p) => p.isKeepsake);
+  const sharedKeepsakes = sharedPosts.filter(
+    (p) => p.approvalStatus === 'approved' && p.isKeepsake,
+  );
   const handle = `@${activeChild.displayName.split(' ')[0].toLowerCase().replace(/[^a-z0-9]/g, '') || 'explorer'}`;
 
   return (

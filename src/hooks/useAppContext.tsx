@@ -9,6 +9,7 @@ import React, {
 import {onAuthStateChanged, type User} from 'firebase/auth';
 import {
   auth,
+  deleteAdultAuthAccount,
   makeSafeId,
   refreshAdultAuthUser,
   resendAdultEmailVerification,
@@ -20,15 +21,19 @@ import {
 } from '../lib/firebase';
 import {
   getStorageEstimate,
-  hashAdultPasscode,
+  hashAdultPassword,
   initializeLocalData,
   localStore,
-  verifyAdultPasscode,
+  validateAdultPasswordStrength,
+  verifyStoredAdultPassword,
+  wipeAllLocalPlaygroundData,
 } from '../lib/localDb';
 import {
   addCloudComment,
   createCloudQrInvitation,
+  deleteAllCloudHouseholdData,
   deleteCloudBlockedAccount,
+  deleteCloudChild,
   deleteCloudCuratedMedia,
   deleteCloudMediaComment,
   deleteCloudPost,
@@ -54,6 +59,7 @@ import {
   syncSharedVideoShareToCloud,
   syncStoryDeliveryToCloud,
   syncStoryToCloud,
+  toggleCloudPostLike,
   updateCloudCuratedMedia,
   updateCloudFriendRequest,
   updateCloudMediaComment,
@@ -249,7 +255,7 @@ function parsePairingInput(rawInput: string): PendingPairInvite {
     // ignore invalid URL
   }
 
-  if (/^KP-\d{4}$/i.test(raw)) {
+  if (/^KP-[A-Z0-9]{4,12}$/i.test(raw)) {
     return {shortCode: raw.toUpperCase()};
   }
   if (/^inv_[a-zA-Z0-9_-]+$/.test(raw)) {
@@ -277,6 +283,7 @@ interface AppContextValue {
   authReady: boolean;
   familyId: string;
   adultUnlocked: boolean;
+  hasAdultPassword: boolean;
   hasPasscode: boolean;
   signInAdult: () => Promise<void>;
   signUpAdultEmail: (email: string, password: string, displayName: string) => Promise<void>;
@@ -284,9 +291,14 @@ interface AppContextValue {
   resendVerificationEmail: () => Promise<void>;
   refreshVerificationStatus: () => Promise<boolean>;
   signOutAdultAccount: () => Promise<void>;
-  setupAdultPasscode: (passcode: string) => Promise<void>;
-  unlockWithPasscode: (passcode: string) => Promise<boolean>;
+  setupAdultPassword: (password: string) => Promise<void>;
+  changeAdultPassword: (currentPassword: string, newPassword: string) => Promise<void>;
+  unlockWithPassword: (password: string) => Promise<boolean>;
+  verifyAdultPasswordAction: (password: string) => Promise<boolean>;
+  setupAdultPasscode: (password: string) => Promise<void>;
+  unlockWithPasscode: (password: string) => Promise<boolean>;
   lockAdultSession: () => void;
+  deleteHouseholdAccountAndData: (currentPassword: string) => Promise<{authDeleted: boolean; message: string}>;
 
   // Settings & Profiles
   settings: HouseholdSettings;
@@ -295,6 +307,7 @@ interface AppContextValue {
   activeChild: ChildProfile;
   addChildProfile: (name: string, ageGroup: ChildProfile['ageGroup'], color: string) => Promise<void>;
   updateChildProfile: (childId: string, patch: Partial<ChildProfile>) => Promise<void>;
+  deleteChildProfile: (childId: string) => Promise<void>;
 
   // Local-First Creations & Storage
   creations: LocalCreation[];
@@ -321,7 +334,12 @@ interface AppContextValue {
   comments: PostComment[];
   activity: ActivityEntry[];
   toggleLikePost: (postId: string) => Promise<void>;
-  addCommentToPost: (postId: string, text: string, replyToId?: string, asAdult?: boolean) => Promise<void>;
+  addCommentToPost: (
+    postId: string,
+    text: string,
+    replyToId?: string,
+    asAdult?: boolean,
+  ) => Promise<ModerationResult>;
   editSharedPost: (postId: string, patch: {title: string; caption: string}) => Promise<boolean>;
   withdrawSharedPost: (postId: string) => Promise<void>;
   moderatePost: (
@@ -520,8 +538,8 @@ interface AppContextValue {
   isDailyLimitReached: boolean;
   isQuietHoursActive: boolean;
   playgroundLockReason: 'daily-limit' | 'quiet-hours' | null;
-  grantExtraPlaygroundMinutes: (minutes: number, pin?: string) => Promise<boolean>;
-  overrideQuietHoursForToday: (pin?: string) => Promise<boolean>;
+  grantExtraPlaygroundMinutes: (minutes: number, password?: string) => Promise<boolean>;
+  overrideQuietHoursForToday: (password?: string) => Promise<boolean>;
   resetDailyPlaygroundTime: () => void;
 
   // Audit & Sync
@@ -909,54 +927,96 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     setIsSyncing(true);
     try {
       const cloud = await fetchCloudSnapshot(adultUser.uid);
+
+      const cloudChildIds = new Set(cloud.children.map((c) => c.childId));
       if (cloud.children.length > 0) {
         for (const c of cloud.children) await localStore.saveChild(c);
         setChildrenProfiles((prev) => {
-          const map = new Map(prev.map((x) => [x.childId, x]));
+          const map = new Map(
+            prev
+              .filter((x) => x.ownerAdultUid === 'local_adult' || cloudChildIds.has(x.childId))
+              .map((x) => [x.childId, x]),
+          );
           cloud.children.forEach((c) => map.set(c.childId, c));
           return Array.from(map.values());
         });
       }
-      if (cloud.sharedPosts.length > 0) {
-        for (const p of cloud.sharedPosts) await localStore.saveSharedPost(p);
-        setSharedPosts((prev) => {
-          const map = new Map(prev.map((x) => [x.postId, x]));
-          cloud.sharedPosts.forEach((p) => map.set(p.postId, {...map.get(p.postId), ...p}));
-          return Array.from(map.values()).sort((a, b) => b.createdAtMs - a.createdAtMs);
-        });
-      }
+
+      const cloudPostIds = new Set(cloud.sharedPosts.map((p) => p.postId));
+      for (const p of cloud.sharedPosts) await localStore.saveSharedPost(p);
+      setSharedPosts((prev) => {
+        const next: SharedPost[] = [];
+        const existingMap = new Map(prev.map((x) => [x.postId, x]));
+        for (const x of prev) {
+          if (x.isCloudSynced && !cloudPostIds.has(x.postId)) {
+            localStore.deleteSharedPost(x.postId).catch(() => undefined);
+          } else if (!x.isCloudSynced && !cloudPostIds.has(x.postId)) {
+            next.push(x);
+          }
+        }
+        cloud.sharedPosts.forEach((p) => next.push({...existingMap.get(p.postId), ...p}));
+        return next.sort((a, b) => b.createdAtMs - a.createdAtMs);
+      });
+
+      const cloudSiteIds = new Set(cloud.approvedSites.map((s) => s.siteId));
       if (cloud.approvedSites.length > 0) {
         for (const s of cloud.approvedSites) await localStore.saveSite(s);
         setApprovedSites((prev) => {
-          const map = new Map(prev.map((x) => [x.siteId, x]));
+          const map = new Map(
+            prev
+              .filter((x) => x.isDefault || x.ownerAdultUid === 'local_adult' || cloudSiteIds.has(x.siteId))
+              .map((x) => [x.siteId, x]),
+          );
           cloud.approvedSites.forEach((s) => map.set(s.siteId, s));
           return Array.from(map.values()).sort((a, b) => b.createdAtMs - a.createdAtMs);
         });
       }
-      if (cloud.invitations.length > 0) {
-        for (const i of cloud.invitations) await localStore.saveInvitation(i);
-        setInvitations((prev) => {
-          const map = new Map(prev.map((x) => [x.inviteId, x]));
-          cloud.invitations.forEach((i) => map.set(i.inviteId, i));
-          return Array.from(map.values()).sort((a, b) => b.createdAtMs - a.createdAtMs);
-        });
-      }
-      if (cloud.friendRequests.length > 0) {
-        for (const fr of cloud.friendRequests) await localStore.saveFriendRequest(fr);
-        setFriendRequests((prev) => {
-          const map = new Map(prev.map((x) => [x.requestId, x]));
-          cloud.friendRequests.forEach((fr) => map.set(fr.requestId, fr));
-          return Array.from(map.values()).sort((a, b) => b.createdAtMs - a.createdAtMs);
-        });
-      }
-      if (cloud.blockedAccounts.length > 0) {
-        for (const b of cloud.blockedAccounts) await localStore.saveBlockedAccount(b);
-        setBlockedAccounts((prev) => {
-          const map = new Map(prev.map((x) => [x.blockId, x]));
-          cloud.blockedAccounts.forEach((b) => map.set(b.blockId, b));
-          return Array.from(map.values()).sort((a, b) => b.createdAtMs - a.createdAtMs);
-        });
-      }
+
+      const cloudInvIds = new Set(cloud.invitations.map((i) => i.inviteId));
+      for (const i of cloud.invitations) await localStore.saveInvitation(i);
+      setInvitations((prev) => {
+        const map = new Map<string, QrInvitation>();
+        for (const x of prev) {
+          if (x.isCloudSynced && !cloudInvIds.has(x.inviteId)) {
+            localStore.deleteInvitation(x.inviteId).catch(() => undefined);
+          } else if (!x.isCloudSynced) {
+            map.set(x.inviteId, x);
+          }
+        }
+        cloud.invitations.forEach((i) => map.set(i.inviteId, i));
+        return Array.from(map.values()).sort((a, b) => b.createdAtMs - a.createdAtMs);
+      });
+
+      const cloudFrIds = new Set(cloud.friendRequests.map((f) => f.requestId));
+      for (const fr of cloud.friendRequests) await localStore.saveFriendRequest(fr);
+      setFriendRequests((prev) => {
+        const map = new Map<string, FriendRequest>();
+        for (const x of prev) {
+          if (x.isCloudSynced && !cloudFrIds.has(x.requestId)) {
+            localStore.deleteFriendRequest(x.requestId).catch(() => undefined);
+          } else if (!x.isCloudSynced) {
+            map.set(x.requestId, x);
+          }
+        }
+        cloud.friendRequests.forEach((fr) => map.set(fr.requestId, fr));
+        return Array.from(map.values()).sort((a, b) => b.createdAtMs - a.createdAtMs);
+      });
+
+      const cloudBlockIds = new Set(cloud.blockedAccounts.map((b) => b.blockId));
+      for (const b of cloud.blockedAccounts) await localStore.saveBlockedAccount(b);
+      setBlockedAccounts((prev) => {
+        const map = new Map<string, BlockedAccount>();
+        for (const x of prev) {
+          if (x.isCloudSynced && !cloudBlockIds.has(x.blockId)) {
+            localStore.deleteBlockedAccount(x.blockId).catch(() => undefined);
+          } else if (!x.isCloudSynced) {
+            map.set(x.blockId, x);
+          }
+        }
+        cloud.blockedAccounts.forEach((b) => map.set(b.blockId, b));
+        return Array.from(map.values()).sort((a, b) => b.createdAtMs - a.createdAtMs);
+      });
+
       if (cloud.accessibilityPreferences.length > 0) {
         for (const p of cloud.accessibilityPreferences) {
           await localStore.saveAccessibilityPrefs(p);
@@ -977,16 +1037,27 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
           return Array.from(map.values()).sort((a, b) => b.createdAtMs - a.createdAtMs);
         });
       }
-      if (cloud.curatedMedia.length > 0) {
-        for (const m of cloud.curatedMedia) await localStore.saveCuratedMedia(m);
-        setCuratedMedia((prev) => {
-          const map = new Map(prev.map((x) => [x.mediaId, x]));
-          cloud.curatedMedia.forEach((m) => map.set(m.mediaId, m));
-          return Array.from(map.values()).sort(
-            (a, b) => Number(b.pinned) - Number(a.pinned) || b.createdAtMs - a.createdAtMs,
-          );
-        });
-      }
+
+      const cloudMediaIds = new Set(cloud.curatedMedia.map((m) => m.mediaId));
+      for (const m of cloud.curatedMedia) await localStore.saveCuratedMedia(m);
+      setCuratedMedia((prev) => {
+        const map = new Map<string, CuratedMediaItem>();
+        for (const x of prev) {
+          if (x.isCloudSynced && !cloudMediaIds.has(x.mediaId)) {
+            localStore.deleteCuratedMedia(x.mediaId).catch(() => undefined);
+            localStore.deleteMediaBlob(x.mediaId).catch(() => undefined);
+          } else if (!x.isCloudSynced) {
+            map.set(x.mediaId, x);
+          }
+        }
+        cloud.curatedMedia.forEach((m) => map.set(m.mediaId, m));
+        const nextList = Array.from(map.values()).sort(
+          (a, b) => Number(b.pinned) - Number(a.pinned) || b.createdAtMs - a.createdAtMs,
+        );
+        const validIds = new Set(nextList.map((m) => m.mediaId));
+        setMediaBlobs((blobs) => blobs.filter((b) => validIds.has(b.mediaId)));
+        return nextList;
+      });
       if (cloud.mediaComments.length > 0) {
         for (const mc of cloud.mediaComments) await localStore.saveMediaComment(mc);
         setMediaComments((prev) => {
@@ -1122,12 +1193,40 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
         });
       }
       if (cloud.moderationPolicy || cloud.notificationPrefs || cloud.screenTimeSettings) {
+        const st = cloud.screenTimeSettings;
+        const today = getLocalDateKey();
+        if (st?.screenTimeDateKey === today) {
+          setScreenTime((prev) => {
+            const base =
+              prev.dateKey === today
+                ? prev
+                : {dateKey: today, usedSeconds: 0, bonusMinutes: 0, quietOverrideDate: ''};
+            const mergedUsage: ScreenTimeUsageState = {
+              dateKey: today,
+              usedSeconds: Math.max(base.usedSeconds, st.screenTimeUsedSeconds || 0),
+              bonusMinutes: Math.max(base.bonusMinutes, st.screenTimeBonusMinutes || 0),
+              quietOverrideDate:
+                base.quietOverrideDate === today || st.screenTimeQuietOverrideDate === today
+                  ? today
+                  : '',
+            };
+            saveScreenTimeUsage(mergedUsage);
+            return mergedUsage;
+          });
+        }
         setSettings((prev) => {
           const merged: HouseholdSettings = {
             ...prev,
             moderationPolicy: cloud.moderationPolicy || prev.moderationPolicy,
             notificationPrefs: cloud.notificationPrefs || prev.notificationPrefs,
-            ...(cloud.screenTimeSettings || {}),
+            ...(st
+              ? {
+                  dailyTimeLimitMinutes: st.dailyTimeLimitMinutes,
+                  quietHoursEnabled: st.quietHoursEnabled,
+                  quietHoursStart: st.quietHoursStart,
+                  quietHoursEnd: st.quietHoursEnd,
+                }
+              : {}),
             updatedAtMs: Date.now(),
           };
           localStore.saveSettings(merged).catch(() => undefined);
@@ -1164,7 +1263,7 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
         ageGroup: '9-11' as const,
         sharingEnabled: true,
         commentsEnabled: true,
-        externalLinksEnabled: true,
+        externalLinksEnabled: false,
         defaultExpirationDays: 3,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
@@ -1626,50 +1725,129 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     }
   }, [playgroundLockReason, activePlayerMedia]);
 
+  const hasAdultPassword = Boolean(
+    (settings.adultPasswordHash && settings.adultPasswordSalt) ||
+      (settings.adultPasscodeHash && settings.adultPasscodeSalt),
+  );
+
+  const verifyAdultPasswordAction = useCallback(
+    async (password: string): Promise<boolean> => {
+      if (!hasAdultPassword) return false;
+      const {valid, needsMigration} = await verifyStoredAdultPassword(password, settings);
+      if (valid && needsMigration) {
+        try {
+          const {hash, salt} = await hashAdultPassword(password);
+          await updateSettings({
+            adultPasswordHash: hash,
+            adultPasswordSalt: salt,
+            adultPasscodeHash: undefined,
+            adultPasscodeSalt: undefined,
+          });
+        } catch {
+          // Non-fatal if migration save fails transiently
+        }
+      }
+      return valid;
+    },
+    [hasAdultPassword, settings, updateSettings],
+  );
+
+  const syncScreenTimeToCloud = useCallback(
+    (nextUsage: ScreenTimeUsageState) => {
+      if (!isVerifiedCloudReady || !adultUser) return;
+      syncModerationPolicyToCloud(adultUser.uid, moderationPolicy, notificationPrefs, {
+        dailyTimeLimitMinutes: settings.dailyTimeLimitMinutes,
+        quietHoursEnabled: settings.quietHoursEnabled,
+        quietHoursStart: settings.quietHoursStart,
+        quietHoursEnd: settings.quietHoursEnd,
+        screenTimeDateKey: nextUsage.dateKey,
+        screenTimeUsedSeconds: nextUsage.usedSeconds,
+        screenTimeBonusMinutes: nextUsage.bonusMinutes,
+        screenTimeQuietOverrideDate: nextUsage.quietOverrideDate,
+      }).catch(() => undefined);
+    },
+    [
+      isVerifiedCloudReady,
+      adultUser,
+      moderationPolicy,
+      notificationPrefs,
+      settings.dailyTimeLimitMinutes,
+      settings.quietHoursEnabled,
+      settings.quietHoursStart,
+      settings.quietHoursEnd,
+    ],
+  );
+
+  // Periodically persist screen-time usage to cloud while verified (at most once per 60s)
+  useEffect(() => {
+    if (!isVerifiedCloudReady || !adultUser || !ready) return;
+    if (dailyLimitMinutes <= 0 && !settings.quietHoursEnabled) return;
+    const id = window.setInterval(() => {
+      syncScreenTimeToCloud(loadScreenTimeUsage());
+    }, 60000);
+    return () => window.clearInterval(id);
+  }, [isVerifiedCloudReady, adultUser, ready, dailyLimitMinutes, settings.quietHoursEnabled, syncScreenTimeToCloud]);
+
   const grantExtraPlaygroundMinutes = useCallback(
-    async (minutes: number, pin?: string): Promise<boolean> => {
-      if (settings.adultPasscodeHash && settings.adultPasscodeSalt && !adultUnlocked) {
-        if (!pin) return false;
-        const ok = await verifyAdultPasscode(pin, settings.adultPasscodeHash, settings.adultPasscodeSalt);
+    async (minutes: number, password?: string): Promise<boolean> => {
+      if (!adultUnlocked) {
+        if (!hasAdultPassword || !password) return false;
+        const ok = await verifyAdultPasswordAction(password);
         if (!ok) return false;
       }
       const nowKey = getLocalDateKey();
+      let computed: ScreenTimeUsageState = {
+        dateKey: nowKey,
+        usedSeconds: 0,
+        bonusMinutes: Math.max(1, minutes),
+        quietOverrideDate: '',
+      };
       setScreenTime((prev) => {
         const base =
           prev.dateKey === nowKey
             ? prev
             : {dateKey: nowKey, usedSeconds: 0, bonusMinutes: 0, quietOverrideDate: ''};
         const next = {...base, bonusMinutes: base.bonusMinutes + Math.max(1, minutes)};
+        computed = next;
         saveScreenTimeUsage(next);
         return next;
       });
+      syncScreenTimeToCloud(computed);
       showToast(`Added +${minutes} extra minutes for today.`, 'success');
       return true;
     },
-    [settings.adultPasscodeHash, settings.adultPasscodeSalt, adultUnlocked, showToast],
+    [adultUnlocked, hasAdultPassword, verifyAdultPasswordAction, syncScreenTimeToCloud, showToast],
   );
 
   const overrideQuietHoursForToday = useCallback(
-    async (pin?: string): Promise<boolean> => {
-      if (settings.adultPasscodeHash && settings.adultPasscodeSalt && !adultUnlocked) {
-        if (!pin) return false;
-        const ok = await verifyAdultPasscode(pin, settings.adultPasscodeHash, settings.adultPasscodeSalt);
+    async (password?: string): Promise<boolean> => {
+      if (!adultUnlocked) {
+        if (!hasAdultPassword || !password) return false;
+        const ok = await verifyAdultPasswordAction(password);
         if (!ok) return false;
       }
       const nowKey = getLocalDateKey();
+      let computed: ScreenTimeUsageState = {
+        dateKey: nowKey,
+        usedSeconds: 0,
+        bonusMinutes: 0,
+        quietOverrideDate: nowKey,
+      };
       setScreenTime((prev) => {
         const base =
           prev.dateKey === nowKey
             ? prev
             : {dateKey: nowKey, usedSeconds: 0, bonusMinutes: 0, quietOverrideDate: ''};
         const next = {...base, quietOverrideDate: nowKey};
+        computed = next;
         saveScreenTimeUsage(next);
         return next;
       });
+      syncScreenTimeToCloud(computed);
       showToast('Quiet hours paused for today.', 'success');
       return true;
     },
-    [settings.adultPasscodeHash, settings.adultPasscodeSalt, adultUnlocked, showToast],
+    [adultUnlocked, hasAdultPassword, verifyAdultPasswordAction, syncScreenTimeToCloud, showToast],
   );
 
   const resetDailyPlaygroundTime = useCallback(() => {
@@ -1681,35 +1859,66 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     };
     setScreenTime(next);
     saveScreenTimeUsage(next);
+    syncScreenTimeToCloud(next);
     showToast('Reset today’s playground timer.');
-  }, [showToast]);
+  }, [syncScreenTimeToCloud, showToast]);
 
-  const setupAdultPasscode = useCallback(
-    async (passcode: string) => {
-      const {hash, salt} = await hashAdultPasscode(passcode);
-      await updateSettings({adultPasscodeHash: hash, adultPasscodeSalt: salt});
+  const setupAdultPassword = useCallback(
+    async (password: string) => {
+      const check = validateAdultPasswordStrength(password);
+      if (!check.valid) {
+        throw new Error(check.message || 'Password does not meet security requirements.');
+      }
+      const {hash, salt} = await hashAdultPassword(password);
+      await updateSettings({
+        adultPasswordHash: hash,
+        adultPasswordSalt: salt,
+        adultPasscodeHash: undefined,
+        adultPasscodeSalt: undefined,
+      });
       setAdultUnlocked(true);
-      await recordAudit('policy', 'Configured on-device adult passcode protection.');
-      showToast('Adult passcode saved securely on this device.', 'success');
+      await recordAudit('policy', 'Configured adult password protection.');
+      showToast('Adult password saved securely on this device.', 'success');
     },
     [updateSettings, recordAudit, showToast],
   );
 
-  const unlockWithPasscode = useCallback(
-    async (passcode: string): Promise<boolean> => {
-      if (!settings.adultPasscodeHash || !settings.adultPasscodeSalt) return false;
-      const ok = await verifyAdultPasscode(
-        passcode,
-        settings.adultPasscodeHash,
-        settings.adultPasscodeSalt,
-      );
+  const changeAdultPassword = useCallback(
+    async (currentPassword: string, newPassword: string) => {
+      if (hasAdultPassword) {
+        const validCurrent = await verifyAdultPasswordAction(currentPassword);
+        if (!validCurrent) {
+          throw new Error('Current adult password is incorrect.');
+        }
+      }
+      const check = validateAdultPasswordStrength(newPassword);
+      if (!check.valid) {
+        throw new Error(check.message || 'New password does not meet security requirements.');
+      }
+      const {hash, salt} = await hashAdultPassword(newPassword);
+      await updateSettings({
+        adultPasswordHash: hash,
+        adultPasswordSalt: salt,
+        adultPasscodeHash: undefined,
+        adultPasscodeSalt: undefined,
+      });
+      setAdultUnlocked(true);
+      await recordAudit('policy', 'Updated adult password.');
+      showToast('Adult password updated.', 'success');
+    },
+    [hasAdultPassword, verifyAdultPasswordAction, updateSettings, recordAudit, showToast],
+  );
+
+  const unlockWithPassword = useCallback(
+    async (password: string): Promise<boolean> => {
+      const ok = await verifyAdultPasswordAction(password);
       if (ok) {
         setAdultUnlocked(true);
         showToast('Adult section unlocked for this session.', 'success');
       }
       return ok;
     },
-    [settings.adultPasscodeHash, settings.adultPasscodeSalt, showToast],
+    [verifyAdultPasswordAction, showToast],
   );
 
   const lockAdultSession = useCallback(() => {
@@ -1720,30 +1929,30 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
   const signInAdult = useCallback(async () => {
     try {
       await signInAdultWithGoogle();
-      if (!settings.adultPasscodeHash) {
+      if (!hasAdultPassword) {
         setAdultUnlocked(true);
       }
       showToast('Signed in as adult guardian.', 'success');
     } catch {
       showToast('Sign-in was cancelled or unavailable.', 'warning');
     }
-  }, [settings.adultPasscodeHash, showToast]);
+  }, [hasAdultPassword, showToast]);
 
   const signUpAdultEmail = useCallback(
     async (email: string, password: string, displayName: string) => {
       await signUpAdultWithEmail(email, password, displayName);
-      if (!settings.adultPasscodeHash) {
+      if (!hasAdultPassword) {
         setAdultUnlocked(true);
       }
       showToast('Account created! Check your inbox to verify your email for cloud sync.', 'success');
     },
-    [settings.adultPasscodeHash, showToast],
+    [hasAdultPassword, showToast],
   );
 
   const signInAdultEmail = useCallback(
     async (email: string, password: string) => {
       const user = await signInAdultWithEmail(email, password);
-      if (!settings.adultPasscodeHash) {
+      if (!hasAdultPassword) {
         setAdultUnlocked(true);
       }
       showToast(
@@ -1753,7 +1962,7 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
         user.emailVerified ? 'success' : 'warning',
       );
     },
-    [settings.adultPasscodeHash, showToast],
+    [hasAdultPassword, showToast],
   );
 
   const resendVerificationEmail = useCallback(async () => {
@@ -1799,7 +2008,7 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
         ageGroup,
         sharingEnabled: true,
         commentsEnabled: true,
-        externalLinksEnabled: ageGroup !== '6-8',
+        externalLinksEnabled: false,
         defaultExpirationDays: settings.defaultExpirationDays,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
@@ -1832,6 +2041,116 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
       }
     },
     [childrenProfiles, isVerifiedCloudReady, recordAudit],
+  );
+
+  const deleteChildProfile = useCallback(
+    async (childId: string) => {
+      if (!adultUnlocked) {
+        showToast('Unlock Adult Controls to remove a child profile.', 'warning');
+        return;
+      }
+      if (childrenProfiles.length <= 1) {
+        showToast('Keep at least one child profile, or use Delete All Household Data below.', 'warning');
+        return;
+      }
+      const target = childrenProfiles.find((c) => c.childId === childId);
+      if (!target) return;
+      const remaining = childrenProfiles.filter((c) => c.childId !== childId);
+      await localStore.deleteChild(childId);
+      setChildrenProfiles(remaining);
+      setAccessibilityPrefsMap((prev) => {
+        const next = {...prev};
+        delete next[childId];
+        return next;
+      });
+      if (settings.activeChildId === childId && remaining[0]) {
+        await updateSettings({activeChildId: remaining[0].childId});
+      }
+      if (isVerifiedCloudReady) {
+        await deleteCloudChild(childId).catch(() => undefined);
+      }
+      await recordAudit('policy', `Deleted child profile "${target.displayName}".`);
+      showToast(`Removed profile for ${target.displayName}.`, 'success');
+    },
+    [
+      adultUnlocked,
+      childrenProfiles,
+      settings.activeChildId,
+      updateSettings,
+      isVerifiedCloudReady,
+      recordAudit,
+      showToast,
+    ],
+  );
+
+  const deleteHouseholdAccountAndData = useCallback(
+    async (currentPassword: string): Promise<{authDeleted: boolean; message: string}> => {
+      if (hasAdultPassword) {
+        const ok = await verifyAdultPasswordAction(currentPassword);
+        if (!ok) {
+          throw new Error('Incorrect adult password.');
+        }
+      }
+      if (isVerifiedCloudReady && adultUser) {
+        await deleteAllCloudHouseholdData(adultUser.uid, familyId);
+      }
+      await wipeAllLocalPlaygroundData();
+      let authDeleted = true;
+      let message = 'All household profiles, creations, media, and cloud records have been permanently deleted.';
+      if (adultUser) {
+        try {
+          await deleteAdultAuthAccount();
+        } catch (err) {
+          authDeleted = false;
+          const errMsg = err instanceof Error ? err.message : '';
+          if (errMsg.includes('requires-recent-login')) {
+            message =
+              'All household data and cloud records were deleted. Sign back in once if you also wish to delete your login credential.';
+          }
+          await signOutAdult().catch(() => undefined);
+        }
+      }
+      setAdultUnlocked(false);
+      setAdultPreviewMedia(null);
+      setActivePlayerMedia(null);
+      setMode('playground');
+      setSection('for-you');
+      const fresh = await initializeLocalData();
+      setSettings(fresh.settings);
+      setChildrenProfiles(fresh.children);
+      setCreations(fresh.creations);
+      setSharedPosts(fresh.sharedPosts);
+      setComments(fresh.comments);
+      setApprovedSites(fresh.approvedSites);
+      setFriendRequests(fresh.friendRequests);
+      setInvitations(fresh.invitations);
+      setActivity(fresh.activity);
+      setAuditEvents(fresh.auditEvents);
+      setCuratedMedia(fresh.curatedMedia);
+      setMediaBlobs(fresh.mediaBlobs);
+      setMediaComments(fresh.mediaComments);
+      setAdultNotifications(fresh.adultNotifications);
+      setSharedVideoShares(fresh.sharedVideoShares);
+      setChildNotifications(fresh.childNotifications);
+      setStories(fresh.stories);
+      setStoryDeliveries(fresh.storyDeliveries);
+      setApprovalHistory(fresh.approvalHistory);
+      setBlockedAccounts(fresh.blockedAccounts);
+      setAccessibilityPrefsMap(
+        Object.fromEntries(fresh.accessibilityPreferences.map((p) => [p.childId, p])),
+      );
+      setScreenTime(loadScreenTimeUsage());
+      showToast(message, authDeleted ? 'success' : 'warning');
+      return {authDeleted, message};
+    },
+    [
+      hasAdultPassword,
+      verifyAdultPasswordAction,
+      isVerifiedCloudReady,
+      adultUser,
+      familyId,
+      showToast,
+    ],
   );
 
   const shareCreationCopy = useCallback(
@@ -2205,6 +2524,7 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
       const target = sharedPosts.find((p) => p.postId === postId);
       if (!target) return;
       const nextLiked = !target.likedByMe;
+      const actorFirst = activeChild.displayName.split(' ')[0] || 'Friend';
       const updated: SharedPost = {
         ...target,
         likedByMe: nextLiked,
@@ -2212,8 +2532,10 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
       };
       await localStore.saveSharedPost(updated);
       setSharedPosts((prev) => prev.map((p) => (p.postId === postId ? updated : p)));
+      if (isVerifiedCloudReady && adultUser && target.isCloudSynced) {
+        toggleCloudPostLike(postId, adultUser.uid, actorFirst, nextLiked).catch(() => undefined);
+      }
       if (nextLiked) {
-        const actorFirst = activeChild.displayName.split(' ')[0];
         await recordActivity('like', `You liked "${target.title}".`);
         if (target.authorChildId && target.authorChildId !== activeChild.childId) {
           await dispatchChildNotification({
@@ -2229,18 +2551,66 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
         }
       }
     },
-    [sharedPosts, activeChild, recordActivity, dispatchChildNotification],
+    [
+      sharedPosts,
+      activeChild,
+      isVerifiedCloudReady,
+      adultUser,
+      recordActivity,
+      dispatchChildNotification,
+    ],
   );
 
   const addCommentToPost = useCallback(
-    async (postId: string, text: string, replyToId = '', asAdult = false) => {
+    async (
+      postId: string,
+      text: string,
+      replyToId = '',
+      asAdult = false,
+    ): Promise<ModerationResult> => {
       const clean = text.trim().slice(0, 300);
-      if (!clean) return;
+      const target = sharedPosts.find((p) => p.postId === postId);
+      const commentId = makeSafeId('cmt');
+      const authorNickname = asAdult
+        ? (adultUser?.displayName || 'Adult Guardian').split(' ')[0].slice(0, 40)
+        : activeChild.displayName.split(' ')[0].slice(0, 40) || 'Explorer';
+
+      if (!asAdult) {
+        const modResult = await checkCommentModeration(clean, moderationPolicy);
+        if (modResult.status === 'blocked' || modResult.status === 'held') {
+          await dispatchAdultNotification({
+            type: modResult.status === 'blocked' ? 'comment_blocked' : 'comment_held',
+            childId: activeChild.childId,
+            childNickname: authorNickname,
+            mediaId: postId,
+            mediaTitle: target?.title || 'Shared post',
+            commentId,
+            commentText: clean || '[empty]',
+            moderationReason: modResult.reason,
+          });
+          await recordAudit(
+            'moderation',
+            `${modResult.status === 'blocked' ? 'Blocked' : 'Held'} post comment from ${authorNickname} on "${target?.title || 'post'}" (${modResult.flags.join(', ')}).`,
+          );
+          return modResult;
+        }
+      } else if (!clean) {
+        return {
+          status: 'blocked',
+          flags: ['empty'],
+          reason: 'Comment is empty.',
+          childMessage: 'Please type a short message first.',
+          matchedTerms: [],
+        };
+      }
+
       const comment: PostComment = {
-        commentId: makeSafeId('cmt'),
+        commentId,
         postId,
         authorAdultUid: adultUser?.uid || 'local_adult',
-        authorName: asAdult ? adultUser?.displayName || 'Adult Guardian' : activeChild.displayName,
+        authorName: asAdult
+          ? (adultUser?.displayName || 'Adult Guardian').slice(0, 40)
+          : authorNickname,
         authorKind: asAdult ? 'adult' : 'child',
         text: clean,
         replyToId,
@@ -2248,7 +2618,6 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
       };
       await localStore.saveComment(comment);
       setComments((prev) => [...prev, comment]);
-      const target = sharedPosts.find((p) => p.postId === postId);
       if (target) {
         const updated = {...target, commentsCount: target.commentsCount + 1};
         await localStore.saveSharedPost(updated);
@@ -2257,25 +2626,52 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
           replyToId ? 'reply' : 'comment',
           `${comment.authorName} commented on "${target.title}".`,
         );
-        if (!asAdult && target.authorChildId && target.authorChildId !== activeChild.childId) {
-          const actorFirst = activeChild.displayName.split(' ')[0];
-          await dispatchChildNotification({
-            recipientChildId: target.authorChildId,
-            type: 'video_commented',
-            actorNickname: actorFirst,
-            actorAvatarColor: activeChild.avatarColor,
-            title: target.title,
-            message: `${actorFirst} commented on your video!`,
-            postId: target.postId,
-            dedupeKey: `cmt_${comment.commentId}`,
+        if (!asAdult) {
+          await dispatchAdultNotification({
+            type: 'comment_published',
+            childId: activeChild.childId,
+            childNickname: authorNickname,
+            mediaId: postId,
+            mediaTitle: target.title,
+            commentId,
+            commentText: clean,
+            moderationReason: 'Published post comment within household safety policy.',
           });
+          if (target.authorChildId && target.authorChildId !== activeChild.childId) {
+            await dispatchChildNotification({
+              recipientChildId: target.authorChildId,
+              type: 'video_commented',
+              actorNickname: authorNickname,
+              actorAvatarColor: activeChild.avatarColor,
+              title: target.title,
+              message: `${authorNickname} commented on your video!`,
+              postId: target.postId,
+              dedupeKey: `cmt_${comment.commentId}`,
+            });
+          }
         }
         if (adultUser && isOnline && target.isCloudSynced) {
           addCloudComment(postId, comment).catch(() => undefined);
         }
       }
+      return {
+        status: 'published',
+        flags: [],
+        reason: 'Approved by family safety policy.',
+        childMessage: 'Comment posted!',
+        matchedTerms: [],
+      };
     },
-    [adultUser, activeChild, sharedPosts, isOnline, recordActivity, dispatchChildNotification],
+    [
+      adultUser,
+      activeChild,
+      sharedPosts,
+      moderationPolicy,
+      isOnline,
+      recordActivity,
+      recordAudit,
+      dispatchChildNotification,
+    ],
   );
 
   const editSharedPost = useCallback(
@@ -2469,6 +2865,10 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
       action: 'approve' | 'reject' | 'request_changes' | 'hide' | 'keepsake' | 'extend' | 'delete',
       noteOrOptions: string | {note?: string; reasonCategory?: ReviewReasonCategory} = '',
     ) => {
+      if (!adultUnlocked) {
+        showToast('Unlock Adult Controls first to review or manage shared posts.', 'warning');
+        return;
+      }
       const target = sharedPosts.find((p) => p.postId === postId);
       if (!target) return;
       if (isVerifiedCloudReady && adultUser && target.ownerAdultUid !== adultUser.uid) {
@@ -2644,6 +3044,7 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
       );
     },
     [
+      adultUnlocked,
       sharedPosts,
       creations,
       adultNotifications,
@@ -3597,7 +3998,20 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
         return cloudInv;
       }
       const inviteId = makeSafeId('inv');
-      const shortCode = `KP-${Math.floor(1000 + Math.random() * 9000)}`;
+      const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+      const bytes = new Uint8Array(8);
+      if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+        crypto.getRandomValues(bytes);
+      } else {
+        for (let i = 0; i < bytes.length; i++) {
+          bytes[i] = Math.floor(Math.random() * 256);
+        }
+      }
+      let codePart = '';
+      for (let i = 0; i < bytes.length; i++) {
+        codePart += alphabet[bytes[i] % alphabet.length];
+      }
+      const shortCode = `KP-${codePart}`;
       const localInv: QrInvitation = {
         inviteId,
         inviteType,
@@ -5881,22 +6295,29 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     authReady,
     familyId,
     adultUnlocked,
-    hasPasscode: Boolean(settings.adultPasscodeHash),
+    hasAdultPassword,
+    hasPasscode: hasAdultPassword,
     signInAdult,
     signUpAdultEmail,
     signInAdultEmail,
     resendVerificationEmail,
     refreshVerificationStatus,
     signOutAdultAccount,
-    setupAdultPasscode,
-    unlockWithPasscode,
+    setupAdultPassword,
+    changeAdultPassword,
+    unlockWithPassword,
+    verifyAdultPasswordAction,
+    setupAdultPasscode: setupAdultPassword,
+    unlockWithPasscode: unlockWithPassword,
     lockAdultSession,
+    deleteHouseholdAccountAndData,
     settings,
     updateSettings,
     childrenProfiles,
     activeChild,
     addChildProfile,
     updateChildProfile,
+    deleteChildProfile,
     creations,
     storageEstimate,
     saveNewCreation,

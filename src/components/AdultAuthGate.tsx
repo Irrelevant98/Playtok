@@ -1,6 +1,7 @@
 import React, {useState} from 'react';
-import {ChevronDown, Lock, Mail, ShieldCheck} from 'lucide-react';
+import {ChevronDown, Eye, EyeOff, Lock, Mail, ShieldCheck} from 'lucide-react';
 import {useApp} from '../hooks/useAppContext';
+import {validateAdultPasswordStrength} from '../lib/localDb';
 
 function formatAuthError(err: unknown): string {
   const code =
@@ -21,7 +22,7 @@ function formatAuthError(err: unknown): string {
     case 'auth/too-many-requests':
       return 'Too many attempts right now. Please wait a moment and try again.';
     case 'auth/network-request-failed':
-      return 'Network error — check your internet connection or use your PIN below.';
+      return 'Network error — check your internet connection or use your Adult Password below.';
     default:
       return err instanceof Error && err.message
         ? err.message
@@ -36,15 +37,15 @@ export const AdultAuthGate: React.FC<{
 }> = ({title, subtitle, children}) => {
   const {
     adultUnlocked,
-    hasPasscode,
+    hasAdultPassword,
     adultUser,
     pendingPairInvite,
     clearPendingPairInvite,
     signInAdult,
     signInAdultEmail,
     signUpAdultEmail,
-    setupAdultPasscode,
-    unlockWithPasscode,
+    setupAdultPassword,
+    unlockWithPassword,
     isOnline,
   } = useApp();
 
@@ -56,12 +57,14 @@ export const AdultAuthGate: React.FC<{
   const [emailError, setEmailError] = useState<string | null>(null);
   const [emailBusy, setEmailBusy] = useState(false);
 
-  const [pin, setPin] = useState('');
-  const [confirmPin, setConfirmPin] = useState('');
+  const [adultPassword, setAdultPassword] = useState('');
+  const [confirmAdultPassword, setConfirmAdultPassword] = useState('');
+  const [showAdultPassword, setShowAdultPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  // Strictly enforce session unlock — persisted cloud login never bypasses the PIN lock
+  // Strictly enforce session unlock — persisted cloud login never bypasses the Adult Password lock
   if (adultUnlocked) {
     return <>{children}</>;
   }
@@ -97,28 +100,36 @@ export const AdultAuthGate: React.FC<{
     }
   };
 
-  const handlePasscodeSubmit = async (e: React.FormEvent) => {
+  const handlePasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
-    if (pin.trim().length < 4) {
-      setError('Use at least 4 digits or characters for the PIN.');
+    const trimmed = adultPassword.trim();
+    if (!trimmed) {
+      setError('Enter your Adult Password.');
       return;
     }
     setBusy(true);
     try {
-      if (!hasPasscode) {
-        if (pin !== confirmPin) {
-          setError('PINs do not match.');
+      if (!hasAdultPassword) {
+        const strength = validateAdultPasswordStrength(trimmed);
+        if (!strength.valid) {
+          setError(strength.message || 'Password does not meet security requirements.');
           return;
         }
-        await setupAdultPasscode(pin.trim());
-        setPin('');
-        setConfirmPin('');
+        if (trimmed !== confirmAdultPassword.trim()) {
+          setError('Passwords do not match.');
+          return;
+        }
+        await setupAdultPassword(trimmed);
+        setAdultPassword('');
+        setConfirmAdultPassword('');
       } else {
-        const ok = await unlockWithPasscode(pin.trim());
-        if (!ok) setError('Incorrect PIN.');
-        else setPin('');
+        const ok = await unlockWithPassword(trimmed);
+        if (!ok) setError('Incorrect Adult Password.');
+        else setAdultPassword('');
       }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to save password.');
     } finally {
       setBusy(false);
     }
@@ -154,44 +165,75 @@ export const AdultAuthGate: React.FC<{
           {subtitle}
         </p>
 
-        {/* Primary Fast Gate: PIN Lock */}
-        <form onSubmit={handlePasscodeSubmit} className="mt-5 space-y-3">
+        {/* Primary Gate: Adult Password Lock */}
+        <form onSubmit={handlePasswordSubmit} className="mt-5 space-y-3">
           <div>
             <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-              {hasPasscode ? 'Enter PIN' : 'Create a 4+ Digit PIN (first-time lock)'}
+              {hasAdultPassword
+                ? 'Adult Password'
+                : 'Create an Adult Password (first-time lock)'}
             </label>
-            <input
-              type="password"
-              inputMode="numeric"
-              autoComplete="off"
-              autoFocus
-              value={pin}
-              onChange={(e) => {
-                setPin(e.target.value);
-                if (error) setError(null);
-              }}
-              placeholder="Minimum 4 digits"
-              className="w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3.5 text-sm tracking-widest text-slate-900 dark:text-white"
-            />
-          </div>
-
-          {!hasPasscode && (
-            <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                Confirm PIN
-              </label>
+            <div className="relative">
               <input
-                type="password"
-                inputMode="numeric"
-                autoComplete="off"
-                value={confirmPin}
+                type={showAdultPassword ? 'text' : 'password'}
+                autoComplete={hasAdultPassword ? 'current-password' : 'new-password'}
+                maxLength={128}
+                autoFocus
+                value={adultPassword}
                 onChange={(e) => {
-                  setConfirmPin(e.target.value);
+                  setAdultPassword(e.target.value);
                   if (error) setError(null);
                 }}
-                placeholder="Re-enter PIN"
-                className="w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3.5 text-sm tracking-widest text-slate-900 dark:text-white"
+                placeholder={
+                  hasAdultPassword
+                    ? 'Enter your Adult Password'
+                    : '8+ chars (letters & numbers) or 12+ passphrase'
+                }
+                className="w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 pl-3.5 pr-11 text-sm text-slate-900 dark:text-white"
               />
+              <button
+                type="button"
+                onClick={() => setShowAdultPassword((v) => !v)}
+                aria-label={showAdultPassword ? 'Hide password' : 'Show password'}
+                className="absolute right-2 top-1/2 -translate-y-1/2 min-h-[34px] min-w-[34px] rounded-lg flex items-center justify-center text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white cursor-pointer"
+              >
+                {showAdultPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+              </button>
+            </div>
+            {!hasAdultPassword && (
+              <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                Use at least 8 characters with letters and numbers/symbols, or a 12+ character passphrase.
+              </p>
+            )}
+          </div>
+
+          {!hasAdultPassword && (
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                Confirm Adult Password
+              </label>
+              <div className="relative">
+                <input
+                  type={showConfirmPassword ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  maxLength={128}
+                  value={confirmAdultPassword}
+                  onChange={(e) => {
+                    setConfirmAdultPassword(e.target.value);
+                    if (error) setError(null);
+                  }}
+                  placeholder="Re-enter your Adult Password"
+                  className="w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 pl-3.5 pr-11 text-sm text-slate-900 dark:text-white"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowConfirmPassword((v) => !v)}
+                  aria-label={showConfirmPassword ? 'Hide confirmation password' : 'Show confirmation password'}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 min-h-[34px] min-w-[34px] rounded-lg flex items-center justify-center text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white cursor-pointer"
+                >
+                  {showConfirmPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
+              </div>
             </div>
           )}
 
@@ -200,9 +242,9 @@ export const AdultAuthGate: React.FC<{
           <button
             type="submit"
             disabled={busy}
-            className="w-full min-h-[44px] rounded-xl bg-ink text-white dark:bg-coral text-sm font-medium hover:opacity-95 transition-opacity cursor-pointer"
+            className="w-full min-h-[44px] rounded-xl bg-ink text-white dark:bg-coral text-sm font-medium hover:opacity-95 transition-opacity disabled:opacity-50 cursor-pointer"
           >
-            {hasPasscode ? 'Unlock' : 'Save PIN & Unlock'}
+            {hasAdultPassword ? 'Unlock' : 'Save Password & Unlock'}
           </button>
           <p className="text-xs text-slate-500 dark:text-slate-400">
             Locks automatically whenever you return to the playground.

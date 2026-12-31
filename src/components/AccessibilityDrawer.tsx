@@ -459,20 +459,25 @@ export const AccessibilityDrawer: React.FC = () => {
                 />
               </label>
 
-              <label className="sm:col-span-2 flex items-center justify-between gap-3 rounded-2xl border border-slate-200 dark:border-slate-700 px-3.5 py-2.5 cursor-pointer">
-                <span className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 dark:text-slate-100">
-                  <Mic className="h-4 w-4 text-slate-500" />
-                  Voice typing (speak instead of typing in writing boxes)
-                </span>
-                <input
-                  type="checkbox"
-                  checked={prefs.voiceDictationEnabled}
-                  onChange={(e) =>
-                    updateAccessibilityPrefs({voiceDictationEnabled: e.target.checked})
-                  }
-                  className="h-4 w-4 accent-coral cursor-pointer"
-                />
-              </label>
+              <div className="sm:col-span-2 rounded-2xl border border-slate-200 dark:border-slate-700 px-3.5 py-2.5 space-y-1.5">
+                <label className="flex items-center justify-between gap-3 cursor-pointer">
+                  <span className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 dark:text-slate-100">
+                    <Mic className="h-4 w-4 text-slate-500" />
+                    Voice typing (speak instead of typing in writing boxes)
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={prefs.voiceDictationEnabled}
+                    onChange={(e) =>
+                      updateAccessibilityPrefs({voiceDictationEnabled: e.target.checked})
+                    }
+                    className="h-4 w-4 accent-coral cursor-pointer"
+                  />
+                </label>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug pl-6">
+                  Off by default. When turned on, tapping the microphone uses your browser or device’s built-in speech recognition service to convert speech to text.
+                </p>
+              </div>
             </div>
           </section>
 

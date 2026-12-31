@@ -1,6 +1,7 @@
 import {initializeApp} from 'firebase/app';
 import {
   createUserWithEmailAndPassword,
+  deleteUser,
   getAuth,
   GoogleAuthProvider,
   sendEmailVerification,
@@ -125,6 +126,12 @@ export async function refreshAdultAuthUser(): Promise<User | null> {
 
 export async function signOutAdult(): Promise<void> {
   await signOut(auth);
+}
+
+export async function deleteAdultAuthAccount(): Promise<void> {
+  if (auth.currentUser) {
+    await deleteUser(auth.currentUser);
+  }
 }
 
 export function makeSafeId(prefix: string): string {

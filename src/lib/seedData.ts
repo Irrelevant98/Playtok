@@ -45,7 +45,7 @@ export const DEFAULT_CHILDREN: ChildProfile[] = [
     ageGroup: '9-11',
     sharingEnabled: true,
     commentsEnabled: true,
-    externalLinksEnabled: true,
+    externalLinksEnabled: false,
     defaultExpirationDays: 3,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),

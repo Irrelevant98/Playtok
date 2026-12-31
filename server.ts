@@ -408,18 +408,138 @@ async function fetchOembedMetadata(oembedUrl: string): Promise<{
   }
 }
 
+interface RateLimitBucket {
+  timestamps: number[];
+}
+
+function createRateLimiter(windowMs: number, maxRequests: number) {
+  const buckets = new Map<string, RateLimitBucket>();
+
+  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const now = Date.now();
+    const cutoff = now - windowMs;
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    let bucket = buckets.get(ip);
+    if (!bucket) {
+      bucket = {timestamps: []};
+      buckets.set(ip, bucket);
+    }
+    bucket.timestamps = bucket.timestamps.filter((ts) => ts > cutoff);
+    if (bucket.timestamps.length >= maxRequests) {
+      const oldest = bucket.timestamps[0] || now;
+      const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({
+        error: 'Too many requests right now. Please wait a moment and try again.',
+      });
+      return;
+    }
+    bucket.timestamps.push(now);
+
+    if (buckets.size > 2000) {
+      for (const [key, b] of buckets.entries()) {
+        if (b.timestamps.every((ts) => ts <= cutoff)) {
+          buckets.delete(key);
+        }
+      }
+    }
+    next();
+  };
+}
+
+function getExpectedHost(req: express.Request): string {
+  const forwardedHost = req.headers['x-forwarded-host'];
+  const raw =
+    typeof forwardedHost === 'string' && forwardedHost.trim()
+      ? forwardedHost.split(',')[0].trim()
+      : req.headers.host || '';
+  return raw.toLowerCase();
+}
+
+function verifySameOriginPost(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction,
+) {
+  if (req.method !== 'POST') {
+    next();
+    return;
+  }
+  const originHeader = req.headers.origin;
+  const refererHeader = req.headers.referer;
+  const expectedHost = getExpectedHost(req);
+
+  if (originHeader && expectedHost) {
+    try {
+      const originHost = new URL(originHeader).host.toLowerCase();
+      if (originHost !== expectedHost) {
+        res.status(403).json({error: 'Cross-origin requests are not allowed.'});
+        return;
+      }
+    } catch {
+      res.status(403).json({error: 'Invalid request origin.'});
+      return;
+    }
+  } else if (refererHeader && expectedHost) {
+    try {
+      const refererHost = new URL(refererHeader).host.toLowerCase();
+      if (refererHost !== expectedHost) {
+        res.status(403).json({error: 'Cross-origin requests are not allowed.'});
+        return;
+      }
+    } catch {
+      res.status(403).json({error: 'Invalid request referer.'});
+      return;
+    }
+  }
+  next();
+}
+
 function createApp() {
   const app = express();
+  const isProd = process.env.NODE_ENV === 'production';
   app.disable('x-powered-by');
+  app.set('trust proxy', 1);
   app.use(express.json({limit: '32kb'}));
 
-  app.use((_req, res, next) => {
+  const cspDirectives = [
+    "default-src 'self'",
+    "base-uri 'self'",
+    "object-src 'none'",
+    "form-action 'self'",
+    isProd
+      ? "script-src 'self' https://apis.google.com"
+      : "script-src 'self' 'unsafe-inline' https://apis.google.com",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' https://fonts.gstatic.com data:",
+    "img-src 'self' data: blob: https://*.ytimg.com https://*.youtube.com https://*.ggpht.com https://*.tiktokcdn.com https://*.tiktokcdn-us.com https://*.tiktokcdn-eu.com https://*.ibyteimg.com https://*.vimeocdn.com https://*.dmcdn.net https://*.dailymotion.com https://*.googleusercontent.com",
+    "media-src 'self' blob: data:",
+    "connect-src 'self' https://*.googleapis.com https://*.firebaseio.com https://*.cloudfunctions.net https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firestore.googleapis.com https://firebaseinstallations.googleapis.com wss://*.firebaseio.com",
+    "frame-src 'self' https:",
+    "worker-src 'self' blob:",
+    "manifest-src 'self'",
+  ].join('; ');
+
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader(
+      'Permissions-Policy',
+      'geolocation=(), payment=(), usb=(), camera=(self), microphone=(self)',
+    );
+    if (req.secure || req.headers['x-forwarded-proto'] === 'https') {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    res.setHeader('Content-Security-Policy', cspDirectives);
     next();
   });
 
-  app.post('/api/media/resolve', async (req, res) => {
+  const mediaResolveLimiter = createRateLimiter(60_000, 25);
+  const moderationCheckLimiter = createRateLimiter(60_000, 90);
+
+  app.use('/api', verifySameOriginPost);
+
+  app.post('/api/media/resolve', mediaResolveLimiter, async (req, res) => {
     const rawUrl = typeof req.body?.url === 'string' ? req.body.url : '';
     let parsed: URL;
     try {
@@ -483,7 +603,7 @@ function createApp() {
     });
   });
 
-  app.post('/api/moderation/check', (req, res) => {
+  app.post('/api/moderation/check', moderationCheckLimiter, (req, res) => {
     const rawText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
     const rawPolicy = (req.body?.policy && typeof req.body.policy === 'object'
       ? req.body.policy

@@ -206,10 +206,17 @@ export const ChildNotificationBell: React.FC<ChildNotificationBellProps> = ({
                   const canWatch = notif.type === 'video_shared' || Boolean(notif.mediaId);
                   const canOpen = isStory || canWatch;
                   return (
-                    <button
+                    <div
                       key={notif.notificationId}
-                      type="button"
+                      role="button"
+                      tabIndex={0}
                       onClick={() => handleOpenNotification(notif)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          handleOpenNotification(notif);
+                        }
+                      }}
                       className={`w-full text-left px-4 py-3.5 flex items-start gap-3 transition-colors hover:bg-slate-50 dark:hover:bg-slate-800/60 cursor-pointer ${
                         !notif.read ? 'bg-coral/[0.05] dark:bg-coral/[0.08]' : ''
                       }`}
@@ -267,7 +274,7 @@ export const ChildNotificationBell: React.FC<ChildNotificationBellProps> = ({
                           </span>
                         )}
                       </div>
-                    </button>
+                    </div>
                   );
                 })
               )}

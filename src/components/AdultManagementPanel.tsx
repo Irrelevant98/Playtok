@@ -65,6 +65,7 @@ import {
   validateDirectVideoFile,
 } from '../lib/mediaResolver';
 import {DEFAULT_RESTRICTED_WORDS} from '../lib/moderation';
+import {validateAdultPasswordStrength} from '../lib/localDb';
 import {
   getBrowserNotificationPermission,
   requestBrowserNotificationPermission,
@@ -86,14 +87,17 @@ export const AdultManagementPanel: React.FC<{isCompanion?: boolean}> = ({isCompa
     signInAdult,
     signOutAdultAccount,
     lockAdultSession,
-    hasPasscode,
-    setupAdultPasscode,
+    hasAdultPassword,
+    setupAdultPassword,
+    changeAdultPassword,
     settings,
     updateSettings,
     childrenProfiles,
     activeChild,
     addChildProfile,
     updateChildProfile,
+    deleteChildProfile,
+    deleteHouseholdAccountAndData,
     sharedPosts,
     creations,
     comments,
@@ -260,26 +264,79 @@ export const AdultManagementPanel: React.FC<{isCompanion?: boolean}> = ({isCompa
   const [pairChildId, setPairChildId] = useState(activeChild.childId);
   const [latestPairInviteId, setLatestPairInviteId] = useState<string | null>(null);
 
-  // PIN management state
-  const [newPin, setNewPin] = useState('');
-  const [confirmNewPin, setConfirmNewPin] = useState('');
-  const [pinMsg, setPinMsg] = useState('');
+  // Adult Password management state
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [showPwFields, setShowPwFields] = useState(false);
+  const [pwMsg, setPwMsg] = useState('');
+  const [pwErr, setPwErr] = useState('');
+  const [pwBusy, setPwBusy] = useState(false);
 
-  const handleUpdatePin = async (e: React.FormEvent) => {
+  // Child & Household deletion state
+  const [confirmDeleteChildId, setConfirmDeleteChildId] = useState<string | null>(null);
+  const [deleteHouseOpen, setDeleteHouseOpen] = useState(false);
+  const [deleteHousePw, setDeleteHousePw] = useState('');
+  const [showDeleteHousePw, setShowDeleteHousePw] = useState(false);
+  const [deleteHouseAck, setDeleteHouseAck] = useState(false);
+  const [deleteHouseBusy, setDeleteHouseBusy] = useState(false);
+  const [deleteHouseErr, setDeleteHouseErr] = useState('');
+
+  const handleUpdatePassword = async (e: React.FormEvent) => {
     e.preventDefault();
-    setPinMsg('');
-    if (newPin.trim().length < 4) {
-      setPinMsg('Use at least 4 digits or characters.');
+    setPwMsg('');
+    setPwErr('');
+    const trimmedNew = newPassword.trim();
+    const strength = validateAdultPasswordStrength(trimmedNew);
+    if (!strength.valid) {
+      setPwErr(strength.message || 'Password does not meet security requirements.');
       return;
     }
-    if (newPin.trim() !== confirmNewPin.trim()) {
-      setPinMsg('PINs do not match.');
+    if (trimmedNew !== confirmNewPassword.trim()) {
+      setPwErr('New passwords do not match.');
       return;
     }
-    await setupAdultPasscode(newPin.trim());
-    setNewPin('');
-    setConfirmNewPin('');
-    setPinMsg('PIN updated.');
+    setPwBusy(true);
+    try {
+      if (hasAdultPassword) {
+        await changeAdultPassword(currentPassword.trim(), trimmedNew);
+        setPwMsg('Adult Password updated.');
+      } else {
+        await setupAdultPassword(trimmedNew);
+        setPwMsg('Adult Password saved.');
+      }
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmNewPassword('');
+    } catch (err) {
+      setPwErr(err instanceof Error ? err.message : 'Unable to update Adult Password.');
+    } finally {
+      setPwBusy(false);
+    }
+  };
+
+  const handleDeleteAllHouseholdData = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setDeleteHouseErr('');
+    if (!deleteHouseAck) {
+      setDeleteHouseErr('Please confirm that you understand all household data will be permanently deleted.');
+      return;
+    }
+    if (hasAdultPassword && !deleteHousePw.trim()) {
+      setDeleteHouseErr('Enter your Adult Password to confirm permanent deletion.');
+      return;
+    }
+    setDeleteHouseBusy(true);
+    try {
+      await deleteHouseholdAccountAndData(deleteHousePw.trim());
+      setDeleteHouseOpen(false);
+      setDeleteHousePw('');
+      setDeleteHouseAck(false);
+    } catch (err) {
+      setDeleteHouseErr(err instanceof Error ? err.message : 'Could not delete household data.');
+    } finally {
+      setDeleteHouseBusy(false);
+    }
   };
 
   const pendingPosts = sharedPosts.filter(
@@ -3673,52 +3730,185 @@ export const AdultManagementPanel: React.FC<{isCompanion?: boolean}> = ({isCompa
                 <PWAInstallButton />
               </div>
 
-              {/* Security PIN Card */}
+              {/* Security Adult Password Card */}
               <form
-                onSubmit={handleUpdatePin}
-                className="space-y-2.5 lg:border-l lg:border-slate-100 lg:dark:border-slate-800 lg:pl-6"
+                onSubmit={handleUpdatePassword}
+                className="space-y-3 lg:border-l lg:border-slate-100 lg:dark:border-slate-800 lg:pl-6"
               >
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-slate-900 dark:text-white flex items-center gap-1.5">
                     <Lock className="h-3.5 w-3.5 text-coral" />
-                    <span>{hasPasscode ? 'Change Access PIN' : 'Set Access PIN'}</span>
+                    <span>{hasAdultPassword ? 'Change Adult Password' : 'Set Adult Password'}</span>
                   </span>
-                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                    {hasPasscode ? 'PIN active' : 'Recommended'}
-                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowPwFields((v) => !v)}
+                      className="text-[11px] font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      {showPwFields ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                      <span>{showPwFields ? 'Hide' : 'Show'}</span>
+                    </button>
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {hasAdultPassword ? 'Password active' : 'Recommended'}
+                    </span>
+                  </div>
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  <input
-                    type="password"
-                    inputMode="numeric"
-                    autoComplete="off"
-                    value={newPin}
-                    onChange={(e) => setNewPin(e.target.value)}
-                    placeholder="New PIN (4+ digits)"
-                    className="min-h-[38px] rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3 text-xs text-slate-900 dark:text-white"
-                  />
-                  <input
-                    type="password"
-                    inputMode="numeric"
-                    autoComplete="off"
-                    value={confirmNewPin}
-                    onChange={(e) => setConfirmNewPin(e.target.value)}
-                    placeholder="Confirm PIN"
-                    className="min-h-[38px] rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3 text-xs text-slate-900 dark:text-white"
-                  />
-                  <button
-                    type="submit"
-                    className="min-h-[38px] rounded-lg bg-ink text-white dark:bg-coral text-xs font-medium cursor-pointer"
-                  >
-                    {hasPasscode ? 'Update PIN' : 'Save PIN'}
-                  </button>
+                <div className="space-y-2">
+                  {hasAdultPassword && (
+                    <input
+                      type={showPwFields ? 'text' : 'password'}
+                      autoComplete="current-password"
+                      maxLength={128}
+                      value={currentPassword}
+                      onChange={(e) => {
+                        setCurrentPassword(e.target.value);
+                        if (pwErr) setPwErr('');
+                      }}
+                      placeholder="Current Adult Password"
+                      className="w-full min-h-[38px] rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3 text-xs text-slate-900 dark:text-white"
+                    />
+                  )}
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <input
+                      type={showPwFields ? 'text' : 'password'}
+                      autoComplete="new-password"
+                      maxLength={128}
+                      value={newPassword}
+                      onChange={(e) => {
+                        setNewPassword(e.target.value);
+                        if (pwErr) setPwErr('');
+                      }}
+                      placeholder="New Password (8+ chars)"
+                      className="min-h-[38px] rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3 text-xs text-slate-900 dark:text-white"
+                    />
+                    <input
+                      type={showPwFields ? 'text' : 'password'}
+                      autoComplete="new-password"
+                      maxLength={128}
+                      value={confirmNewPassword}
+                      onChange={(e) => {
+                        setConfirmNewPassword(e.target.value);
+                        if (pwErr) setPwErr('');
+                      }}
+                      placeholder="Confirm Password"
+                      className="min-h-[38px] rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3 text-xs text-slate-900 dark:text-white"
+                    />
+                    <button
+                      type="submit"
+                      disabled={pwBusy}
+                      className="min-h-[38px] rounded-lg bg-ink text-white dark:bg-coral text-xs font-medium disabled:opacity-50 cursor-pointer"
+                    >
+                      {pwBusy ? 'Saving…' : hasAdultPassword ? 'Update Password' : 'Save Password'}
+                    </button>
+                  </div>
                 </div>
-                {pinMsg && (
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Use at least 8 characters with letters and numbers/symbols, or a 12+ character passphrase.
+                </p>
+                {pwErr && <p className="text-[11px] font-medium text-coral">{pwErr}</p>}
+                {pwMsg && (
                   <p className="text-[11px] font-medium text-teal-700 dark:text-teal-400">
-                    {pinMsg}
+                    {pwMsg}
                   </p>
                 )}
               </form>
+            </div>
+
+            {/* Data Privacy & Permanent Account/Household Deletion */}
+            <div className="lg:col-span-2 rounded-2xl border border-rose-200 dark:border-rose-900/60 bg-white dark:bg-surface-dark p-6 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+                    <Trash2 className="h-4 w-4 text-rose-600 dark:text-rose-400" />
+                    <span>Household Data &amp; Account Deletion</span>
+                  </h3>
+                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                    Permanently erase all child profiles, creations, media uploads, friend requests,
+                    history, and synced cloud records for this household.
+                  </p>
+                </div>
+                {!deleteHouseOpen && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDeleteHouseOpen(true);
+                      setDeleteHouseErr('');
+                    }}
+                    className="min-h-[40px] px-4 rounded-xl border border-rose-300 dark:border-rose-700 text-xs font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/30 cursor-pointer shrink-0"
+                  >
+                    Delete All Household Data
+                  </button>
+                )}
+              </div>
+
+              {deleteHouseOpen && (
+                <form
+                  onSubmit={handleDeleteAllHouseholdData}
+                  className="rounded-xl bg-rose-50/70 dark:bg-rose-950/25 border border-rose-200 dark:border-rose-800/70 p-4 space-y-3"
+                >
+                  <label className="flex items-start gap-2.5 text-xs text-rose-950 dark:text-rose-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={deleteHouseAck}
+                      onChange={(e) => {
+                        setDeleteHouseAck(e.target.checked);
+                        if (deleteHouseErr) setDeleteHouseErr('');
+                      }}
+                      className="mt-0.5 h-4 w-4 accent-rose-600 shrink-0"
+                    />
+                    <span>
+                      I understand this permanently deletes all household data from this device and cloud storage and cannot be undone.
+                    </span>
+                  </label>
+                  {hasAdultPassword && (
+                    <div className="relative max-w-sm">
+                      <input
+                        type={showDeleteHousePw ? 'text' : 'password'}
+                        autoComplete="current-password"
+                        maxLength={128}
+                        value={deleteHousePw}
+                        onChange={(e) => {
+                          setDeleteHousePw(e.target.value);
+                          if (deleteHouseErr) setDeleteHouseErr('');
+                        }}
+                        placeholder="Enter Adult Password to confirm"
+                        className="w-full min-h-[40px] rounded-lg border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-900 pl-3 pr-10 text-xs text-slate-900 dark:text-white"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowDeleteHousePw((v) => !v)}
+                        aria-label={showDeleteHousePw ? 'Hide password' : 'Show password'}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 min-h-[30px] min-w-[30px] flex items-center justify-center text-slate-500 hover:text-slate-800 dark:text-slate-400 cursor-pointer"
+                      >
+                        {showDeleteHousePw ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                      </button>
+                    </div>
+                  )}
+                  {deleteHouseErr && <p className="text-xs font-medium text-coral">{deleteHouseErr}</p>}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="submit"
+                      disabled={deleteHouseBusy}
+                      className="min-h-[38px] px-4 rounded-xl bg-rose-600 text-white text-xs font-semibold hover:bg-rose-700 disabled:opacity-50 cursor-pointer"
+                    >
+                      {deleteHouseBusy ? 'Deleting All Data…' : 'Permanently Delete Everything'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDeleteHouseOpen(false);
+                        setDeleteHousePw('');
+                        setDeleteHouseAck(false);
+                        setDeleteHouseErr('');
+                      }}
+                      className="min-h-[38px] px-4 rounded-xl border border-slate-300 dark:border-slate-600 text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              )}
             </div>
           </div>
         </div>
@@ -3732,21 +3922,55 @@ export const AdultManagementPanel: React.FC<{isCompanion?: boolean}> = ({isCompa
                 key={child.childId}
                 className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-surface-dark p-5 space-y-4"
               >
-                <div className="flex items-center gap-3">
-                  <div
-                    className="h-11 w-11 rounded-full text-white font-semibold flex items-center justify-center shrink-0"
-                    style={{backgroundColor: child.avatarColor}}
-                  >
-                    {child.avatarInitial}
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div
+                      className="h-11 w-11 rounded-full text-white font-semibold flex items-center justify-center shrink-0"
+                      style={{backgroundColor: child.avatarColor}}
+                    >
+                      {child.avatarInitial}
+                    </div>
+                    <div className="min-w-0">
+                      <h3 className="text-base font-semibold text-slate-900 dark:text-white truncate">
+                        {child.displayName}
+                      </h3>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        Ages {child.ageGroup} · {child.defaultExpirationDays}-day share expiry
+                      </p>
+                    </div>
                   </div>
-                  <div>
-                    <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-                      {child.displayName}
-                    </h3>
-                    <p className="text-xs text-slate-500 dark:text-slate-400">
-                      Ages {child.ageGroup} · {child.defaultExpirationDays}-day share expiry
-                    </p>
-                  </div>
+                  {childrenProfiles.length > 1 &&
+                    (confirmDeleteChildId === child.childId ? (
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await deleteChildProfile(child.childId);
+                            setConfirmDeleteChildId(null);
+                          }}
+                          className="min-h-[32px] px-2.5 rounded-lg bg-rose-600 text-white text-[11px] font-semibold cursor-pointer"
+                        >
+                          Confirm Remove
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteChildId(null)}
+                          className="min-h-[32px] px-2 rounded-lg border border-slate-300 dark:border-slate-600 text-[11px] text-slate-600 dark:text-slate-300 cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteChildId(child.childId)}
+                        aria-label={`Remove profile for ${child.displayName}`}
+                        className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        <span>Remove</span>
+                      </button>
+                    ))}
                 </div>
                 <div className="space-y-2.5 pt-3 border-t border-slate-100 dark:border-slate-800 text-sm">
                   <label className="flex items-center justify-between cursor-pointer">

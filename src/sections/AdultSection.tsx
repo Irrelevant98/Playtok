@@ -6,7 +6,7 @@ export const AdultSection: React.FC = () => {
   return (
     <AdultAuthGate
       title="Protected Controls"
-      subtitle="Enter your PIN to manage media links, friend approvals, and household settings."
+      subtitle="Enter your Adult Password to manage media links, friend approvals, and household settings."
     >
       <AdultManagementPanel isCompanion={false} />
     </AdultAuthGate>

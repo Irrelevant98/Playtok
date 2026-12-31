@@ -73,7 +73,7 @@ export const TopSettingsBar: React.FC<TopSettingsBarProps> = ({
               <span className="hidden sm:inline">Settings</span>
             </span>
 
-            {/* PIN-Protected Management Controls */}
+            {/* Password-Protected Management Controls */}
             <button
               type="button"
               onClick={() => {
@@ -94,7 +94,7 @@ export const TopSettingsBar: React.FC<TopSettingsBarProps> = ({
               <span>Manage</span>
             </button>
 
-            {/* Full-Screen Companion View (also PIN-gated) */}
+            {/* Full-Screen Companion View (also password-gated) */}
             <button
               type="button"
               onClick={() => {

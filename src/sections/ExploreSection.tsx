@@ -2,6 +2,8 @@ import React, {useState} from 'react';
 import {
   ArrowLeft,
   ExternalLink,
+  Eye,
+  EyeOff,
   Globe,
   Lock,
   RefreshCw,
@@ -10,15 +12,31 @@ import {
   WifiOff,
 } from 'lucide-react';
 import {useApp} from '../hooks/useAppContext';
+import {validateAdultPasswordStrength} from '../lib/localDb';
 import {SITE_CATEGORIES, type ApprovedSite, type SiteCategory} from '../types';
 
 export const ExploreSection: React.FC = () => {
-  const {approvedSites, isOnline, settings, activeChild} = useApp();
+  const {
+    approvedSites,
+    isOnline,
+    settings,
+    activeChild,
+    adultUnlocked,
+    hasAdultPassword,
+    verifyAdultPasswordAction,
+    setupAdultPassword,
+  } = useApp();
   const [category, setCategory] = useState<'All' | SiteCategory>('All');
   const [openSite, setOpenSite] = useState<ApprovedSite | null>(null);
   const [frameKey, setFrameKey] = useState(0);
   const [embedBlockedFallback, setEmbedBlockedFallback] = useState(false);
   const [confirmExternalSite, setConfirmExternalSite] = useState<ApprovedSite | null>(null);
+  const [externalGatePw, setExternalGatePw] = useState('');
+  const [externalGateConfirmPw, setExternalGateConfirmPw] = useState('');
+  const [showExternalGatePw, setShowExternalGatePw] = useState(false);
+  const [externalGateVerified, setExternalGateVerified] = useState(false);
+  const [externalGateError, setExternalGateError] = useState('');
+  const [externalGateBusy, setExternalGateBusy] = useState(false);
 
   const canLeaveApp = settings.allowExternalLinks && activeChild.externalLinksEnabled;
 
@@ -111,7 +129,13 @@ export const ExploreSection: React.FC = () => {
               {canLeaveApp ? (
                 <button
                   type="button"
-                  onClick={() => setConfirmExternalSite(openSite)}
+                  onClick={() => {
+                    setConfirmExternalSite(openSite);
+                    setExternalGatePw('');
+                    setExternalGateConfirmPw('');
+                    setExternalGateError('');
+                    setExternalGateVerified(adultUnlocked);
+                  }}
                   className="min-h-[44px] px-5 rounded-xl bg-ink text-white dark:bg-coral text-sm font-medium flex items-center gap-2 hover:opacity-90 cursor-pointer"
                 >
                   <ExternalLink className="h-4 w-4" />
@@ -137,14 +161,14 @@ export const ExploreSection: React.FC = () => {
               key={frameKey}
               src={openSite.url}
               title={openSite.title}
-              sandbox="allow-scripts allow-same-origin allow-forms"
+              sandbox="allow-scripts allow-forms"
               referrerPolicy="no-referrer"
               className="h-full w-full border-0"
             />
           </div>
         )}
 
-        {/* Explicit Leaving-Playground Warning Modal */}
+        {/* Explicit Leaving-Playground Warning Modal (Adult-Password Gated) */}
         {confirmExternalSite && (
           <div
             className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4"
@@ -162,25 +186,148 @@ export const ExploreSection: React.FC = () => {
                 <strong>{confirmExternalSite.domain}</strong> in a new browser tab. When finished,
                 switch back to Kids Playground.
               </p>
-              <div className="flex items-center gap-2.5">
-                <a
-                  href={confirmExternalSite.url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  onClick={() => setConfirmExternalSite(null)}
-                  className="flex-1 min-h-[44px] rounded-xl bg-coral text-white text-sm font-medium flex items-center justify-center gap-2 hover:bg-coral-hover"
+
+              {externalGateVerified || adultUnlocked ? (
+                <div className="flex items-center gap-2.5">
+                  <a
+                    href={confirmExternalSite.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={() => setConfirmExternalSite(null)}
+                    className="flex-1 min-h-[44px] rounded-xl bg-coral text-white text-sm font-medium flex items-center justify-center gap-2 hover:bg-coral-hover"
+                  >
+                    <span>Continue</span>
+                    <ExternalLink className="h-4 w-4" />
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmExternalSite(null)}
+                    className="min-h-[44px] px-4 rounded-xl border border-slate-300 dark:border-slate-600 text-sm font-medium text-slate-800 dark:text-slate-100 cursor-pointer"
+                  >
+                    Stay Here
+                  </button>
+                </div>
+              ) : (
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    setExternalGateError('');
+                    const trimmed = externalGatePw.trim();
+                    if (!trimmed) {
+                      setExternalGateError('Enter your Adult Password first.');
+                      return;
+                    }
+                    setExternalGateBusy(true);
+                    try {
+                      if (!hasAdultPassword) {
+                        const strength = validateAdultPasswordStrength(trimmed);
+                        if (!strength.valid) {
+                          setExternalGateError(
+                            strength.message || 'Password does not meet security requirements.',
+                          );
+                          return;
+                        }
+                        if (trimmed !== externalGateConfirmPw.trim()) {
+                          setExternalGateError('Passwords do not match.');
+                          return;
+                        }
+                        await setupAdultPassword(trimmed);
+                        setExternalGateVerified(true);
+                      } else {
+                        const ok = await verifyAdultPasswordAction(trimmed);
+                        if (!ok) {
+                          setExternalGateError('Incorrect Adult Password.');
+                        } else {
+                          setExternalGateVerified(true);
+                        }
+                      }
+                    } catch (err) {
+                      setExternalGateError(
+                        err instanceof Error ? err.message : 'Verification failed.',
+                      );
+                    } finally {
+                      setExternalGateBusy(false);
+                    }
+                  }}
+                  className="space-y-3"
                 >
-                  <span>Continue</span>
-                  <ExternalLink className="h-4 w-4" />
-                </a>
-                <button
-                  type="button"
-                  onClick={() => setConfirmExternalSite(null)}
-                  className="min-h-[44px] px-4 rounded-xl border border-slate-300 dark:border-slate-600 text-sm font-medium text-slate-800 dark:text-slate-100 cursor-pointer"
-                >
-                  Stay Here
-                </button>
-              </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      {hasAdultPassword
+                        ? 'Adult confirmation required before opening an external tab'
+                        : 'Set an Adult Password before opening an external browser tab'}
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={showExternalGatePw ? 'text' : 'password'}
+                        autoComplete={hasAdultPassword ? 'current-password' : 'new-password'}
+                        maxLength={128}
+                        autoFocus
+                        value={externalGatePw}
+                        onChange={(e) => {
+                          setExternalGatePw(e.target.value);
+                          if (externalGateError) setExternalGateError('');
+                        }}
+                        placeholder={
+                          hasAdultPassword
+                            ? 'Enter Adult Password'
+                            : 'New Adult Password (8+ chars)'
+                        }
+                        className="w-full min-h-[40px] rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 pl-3 pr-10 text-sm text-slate-900 dark:text-white"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowExternalGatePw((v) => !v)}
+                        aria-label={showExternalGatePw ? 'Hide password' : 'Show password'}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 min-h-[30px] min-w-[30px] flex items-center justify-center text-slate-500 hover:text-slate-800 dark:text-slate-400 cursor-pointer"
+                      >
+                        {showExternalGatePw ? (
+                          <EyeOff className="h-4 w-4" />
+                        ) : (
+                          <Eye className="h-4 w-4" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                  {!hasAdultPassword && (
+                    <input
+                      type={showExternalGatePw ? 'text' : 'password'}
+                      autoComplete="new-password"
+                      maxLength={128}
+                      value={externalGateConfirmPw}
+                      onChange={(e) => {
+                        setExternalGateConfirmPw(e.target.value);
+                        if (externalGateError) setExternalGateError('');
+                      }}
+                      placeholder="Confirm Adult Password"
+                      className="w-full min-h-[40px] rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3 text-sm text-slate-900 dark:text-white"
+                    />
+                  )}
+                  {externalGateError && (
+                    <p className="text-xs font-medium text-coral">{externalGateError}</p>
+                  )}
+                  <div className="flex items-center gap-2.5">
+                    <button
+                      type="submit"
+                      disabled={externalGateBusy}
+                      className="flex-1 min-h-[42px] rounded-xl bg-ink text-white dark:bg-coral text-xs font-semibold disabled:opacity-50 cursor-pointer"
+                    >
+                      {externalGateBusy
+                        ? 'Checking…'
+                        : hasAdultPassword
+                          ? 'Verify Adult Password'
+                          : 'Save Password'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmExternalSite(null)}
+                      className="min-h-[42px] px-4 rounded-xl border border-slate-300 dark:border-slate-600 text-xs font-medium text-slate-800 dark:text-slate-100 cursor-pointer"
+                    >
+                      Stay Here
+                    </button>
+                  </div>
+                </form>
+              )}
             </div>
           </div>
         )}

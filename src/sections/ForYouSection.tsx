@@ -69,7 +69,6 @@ export const ForYouSection: React.FC = () => {
     sharedPosts,
     comments,
     toggleLikePost,
-    moderatePost,
     activeChild,
     playgroundLockReason,
     setSection,
@@ -848,30 +847,19 @@ export const ForYouSection: React.FC = () => {
                     </span>
                   </button>
 
-                  {/* Bookmark / Keepsake (posts only — videos already use Heart/Save) */}
-                  {!isMedia && (
-                    <button
-                      type="button"
-                      onClick={() => moderatePost(entry.item.postId, 'keepsake')}
-                      aria-label="Save keepsake"
-                      className="flex flex-col items-center gap-1 cursor-pointer group"
+                  {/* Read-only Keepsake indicator (adults mark keepsakes in Adult Controls) */}
+                  {!isMedia && entry.item.isKeepsake && (
+                    <div
+                      aria-label="Saved keepsake"
+                      className="flex flex-col items-center gap-1"
                     >
-                      <span
-                        className={`h-12 w-12 rounded-full bg-black/40 backdrop-blur-md flex items-center justify-center transition-colors group-active:scale-90 ${
-                          entry.item.isKeepsake
-                            ? 'text-amber-400'
-                            : 'text-white hover:bg-black/60'
-                        }`}
-                      >
-                        <Bookmark
-                          className="h-6 w-6"
-                          fill={entry.item.isKeepsake ? 'currentColor' : 'none'}
-                        />
+                      <span className="h-12 w-12 rounded-full bg-black/40 backdrop-blur-md flex items-center justify-center text-amber-400">
+                        <Bookmark className="h-6 w-6" fill="currentColor" />
                       </span>
                       <span className="text-[11px] font-semibold text-white drop-shadow">
-                        {entry.item.isKeepsake ? 'Saved' : 'Keep'}
+                        Keepsake
                       </span>
-                    </button>
+                    </div>
                   )}
 
                   {/* Share with Approved Friends (Embeddable online videos & circle posts) */}

@@ -153,6 +153,19 @@
       },
       "required": ["inviteId", "inviteType", "shortCode", "createdByAdultUid", "familyId", "label", "used", "usedByAdultUid", "expiresAtMs", "createdAt", "updatedAt"]
     },
+    "QrCodeIndex": {
+      "title": "QrCodeIndex",
+      "description": "Expiring short-code lookup record mapping a QR short code to its invitation document.",
+      "type": "object",
+      "properties": {
+        "shortCode": { "type": "string", "maxLength": 16, "pattern": "^KP-[A-Z0-9]{4,12}$" },
+        "inviteId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdByAdultUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "expiresAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["shortCode", "inviteId", "createdByAdultUid", "expiresAtMs", "createdAt"]
+    },
     "FriendRequest": {
       "title": "FriendRequest",
       "description": "Dual-consent friendship request requiring both independent adult authorization and receiving-child consent.",
@@ -312,6 +325,10 @@
         "quietHoursEnabled": { "type": "boolean" },
         "quietHoursStart": { "type": "string", "maxLength": 5, "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$" },
         "quietHoursEnd": { "type": "string", "maxLength": 5, "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$" },
+        "screenTimeDateKey": { "type": "string", "maxLength": 10 },
+        "screenTimeUsedSeconds": { "type": "number" },
+        "screenTimeBonusMinutes": { "type": "number" },
+        "screenTimeQuietOverrideDate": { "type": "string", "maxLength": 10 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerAdultUid", "customRestrictedWords", "blockInsults", "blockThreats", "blockPersonalInfo", "useCustomDictionary", "autoAction", "maxCommentLength", "browserPushEnabled", "notifyOnNormalComments", "notifyOnEdits", "notifyOnModerationAlerts", "dailyTimeLimitMinutes", "quietHoursEnabled", "quietHoursStart", "quietHoursEnd", "updatedAt"]
@@ -499,6 +516,7 @@
     "/sharedPosts/{postId}/likes/{likeId}": { "schema": { "$ref": "#/entities/PostLike" }, "description": "Likes on shared posts." },
     "/approvedSites/{siteId}": { "schema": { "$ref": "#/entities/ApprovedSite" }, "description": "Adult-managed Explore website library." },
     "/qrInvitations/{inviteId}": { "schema": { "$ref": "#/entities/QrInvitation" }, "description": "Single-use expiring QR invitations." },
+    "/qrCodeIndex/{shortCode}": { "schema": { "$ref": "#/entities/QrCodeIndex" }, "description": "Short-code lookup index for cross-household QR invitation redemption." },
     "/friendRequests/{requestId}": { "schema": { "$ref": "#/entities/FriendRequest" }, "description": "Dual-adult approved friend requests." },
     "/auditEvents/{eventId}": { "schema": { "$ref": "#/entities/AuditEvent" }, "description": "Adult activity overview records." },
     "/curatedMedia/{mediaId}": { "schema": { "$ref": "#/entities/CuratedMedia" }, "description": "Adult-managed URL-to-media cards for the children's playground." },

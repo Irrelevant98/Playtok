@@ -1,6 +1,7 @@
 import React, {useState} from 'react';
-import {Clock, Lock, MoonStar, Plus, ShieldCheck, Unlock} from 'lucide-react';
+import {Clock, Eye, EyeOff, Lock, MoonStar, Plus, ShieldCheck, Unlock} from 'lucide-react';
 import {useApp} from '../hooks/useAppContext';
+import {validateAdultPasswordStrength} from '../lib/localDb';
 import {ReadAloudButton} from './ReadAloudButton';
 
 function formatClockTime(hhmm: string): string {
@@ -18,15 +19,19 @@ export const TimeLimitOverlay: React.FC = () => {
     dailyUsedMinutes,
     effectiveDailyLimitMinutes,
     settings,
-    hasPasscode,
+    adultUnlocked,
+    hasAdultPassword,
+    setupAdultPassword,
     grantExtraPlaygroundMinutes,
     overrideQuietHoursForToday,
     setSection,
     setMode,
   } = useApp();
 
-  const [showPinBox, setShowPinBox] = useState(false);
-  const [pin, setPin] = useState('');
+  const [showPasswordBox, setShowPasswordBox] = useState(false);
+  const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPw, setShowPw] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -34,20 +39,45 @@ export const TimeLimitOverlay: React.FC = () => {
 
   const isQuiet = playgroundLockReason === 'quiet-hours';
 
-  const handleGrantExtra = async (minutes: number) => {
-    if (hasPasscode && pin.trim().length < 4) {
-      setError('Enter your parent PIN first.');
+  const handleSetupPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = password.trim();
+    const strength = validateAdultPasswordStrength(trimmed);
+    if (!strength.valid) {
+      setError(strength.message || 'Password does not meet security requirements.');
+      return;
+    }
+    if (trimmed !== confirmPassword.trim()) {
+      setError('Passwords do not match.');
       return;
     }
     setBusy(true);
     setError('');
     try {
-      const ok = await grantExtraPlaygroundMinutes(minutes, pin.trim());
+      await setupAdultPassword(trimmed);
+      setPassword('');
+      setConfirmPassword('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to save Adult Password.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleGrantExtra = async (minutes: number) => {
+    if (!adultUnlocked && !password.trim()) {
+      setError('Enter your Adult Password first.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const ok = await grantExtraPlaygroundMinutes(minutes, password.trim());
       if (!ok) {
-        setError('Incorrect PIN.');
+        setError('Incorrect Adult Password.');
       } else {
-        setPin('');
-        setShowPinBox(false);
+        setPassword('');
+        setShowPasswordBox(false);
       }
     } finally {
       setBusy(false);
@@ -55,19 +85,19 @@ export const TimeLimitOverlay: React.FC = () => {
   };
 
   const handleOverrideQuiet = async () => {
-    if (hasPasscode && pin.trim().length < 4) {
-      setError('Enter your parent PIN first.');
+    if (!adultUnlocked && !password.trim()) {
+      setError('Enter your Adult Password first.');
       return;
     }
     setBusy(true);
     setError('');
     try {
-      const ok = await overrideQuietHoursForToday(pin.trim());
+      const ok = await overrideQuietHoursForToday(password.trim());
       if (!ok) {
-        setError('Incorrect PIN.');
+        setError('Incorrect Adult Password.');
       } else {
-        setPin('');
-        setShowPinBox(false);
+        setPassword('');
+        setShowPasswordBox(false);
       }
     } finally {
       setBusy(false);
@@ -113,15 +143,15 @@ export const TimeLimitOverlay: React.FC = () => {
           </div>
         </div>
 
-        {!showPinBox ? (
+        {!showPasswordBox ? (
           <div className="pt-2 flex flex-col sm:flex-row items-center justify-center gap-2.5">
             <button
               type="button"
-              onClick={() => setShowPinBox(true)}
+              onClick={() => setShowPasswordBox(true)}
               className="w-full sm:w-auto min-h-[42px] px-4 rounded-xl bg-white/15 hover:bg-white/25 text-xs font-semibold text-white inline-flex items-center justify-center gap-1.5 cursor-pointer"
             >
               <Unlock className="h-3.5 w-3.5" />
-              <span>Parent Passcode</span>
+              <span>Parent Password</span>
             </button>
             <button
               type="button"
@@ -135,32 +165,118 @@ export const TimeLimitOverlay: React.FC = () => {
               <span>Open Settings</span>
             </button>
           </div>
-        ) : (
-          <div className="rounded-2xl bg-black/35 border border-white/15 p-4 text-left space-y-3">
-            {hasPasscode ? (
-              <div>
-                <label className="block text-[11px] font-medium text-white/75 mb-1">
-                  Enter Parent PIN to grant extra time
-                </label>
+        ) : !hasAdultPassword && !adultUnlocked ? (
+          <form
+            onSubmit={handleSetupPassword}
+            className="rounded-2xl bg-black/35 border border-white/15 p-4 text-left space-y-3"
+          >
+            <p className="text-xs text-amber-200 flex items-start gap-2 leading-relaxed">
+              <ShieldCheck className="h-4 w-4 shrink-0 mt-0.5" />
+              <span>
+                Create an Adult Password first so only a grown-up can grant extra time or pause quiet hours.
+              </span>
+            </p>
+            <div>
+              <label className="block text-[11px] font-medium text-white/75 mb-1">
+                New Adult Password
+              </label>
+              <div className="relative">
                 <input
-                  type="password"
-                  inputMode="numeric"
-                  autoComplete="off"
+                  type={showPw ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  maxLength={128}
                   autoFocus
-                  value={pin}
+                  value={password}
                   onChange={(e) => {
-                    setPin(e.target.value);
+                    setPassword(e.target.value);
                     if (error) setError('');
                   }}
-                  placeholder="PIN (4+ digits)"
-                  className="w-full min-h-[40px] rounded-xl border border-white/20 bg-white/10 px-3 text-sm tracking-widest text-white placeholder:text-white/40"
+                  placeholder="8+ chars (letters & numbers) or 12+ passphrase"
+                  className="w-full min-h-[40px] rounded-xl border border-white/20 bg-white/10 pl-3 pr-10 text-sm text-white placeholder:text-white/40"
                 />
+                <button
+                  type="button"
+                  onClick={() => setShowPw((v) => !v)}
+                  aria-label={showPw ? 'Hide password' : 'Show password'}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 min-h-[32px] min-w-[32px] flex items-center justify-center text-white/70 hover:text-white cursor-pointer"
+                >
+                  {showPw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
               </div>
-            ) : (
-              <p className="text-xs text-amber-200 flex items-start gap-2 leading-relaxed">
-                <ShieldCheck className="h-4 w-4 shrink-0 mt-0.5" />
-                <span>No parent PIN is set yet. Grant time below or open Settings to add a PIN.</span>
-              </p>
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-white/75 mb-1">
+                Confirm Adult Password
+              </label>
+              <input
+                type={showPw ? 'text' : 'password'}
+                autoComplete="new-password"
+                maxLength={128}
+                value={confirmPassword}
+                onChange={(e) => {
+                  setConfirmPassword(e.target.value);
+                  if (error) setError('');
+                }}
+                placeholder="Re-enter Adult Password"
+                className="w-full min-h-[40px] rounded-xl border border-white/20 bg-white/10 px-3 text-sm text-white placeholder:text-white/40"
+              />
+            </div>
+
+            {error && <p className="text-xs font-medium text-coral">{error}</p>}
+
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="submit"
+                disabled={busy}
+                className="flex-1 min-h-[38px] px-3 rounded-xl bg-coral text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+              >
+                Save Password & Continue
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowPasswordBox(false);
+                  setError('');
+                  setPassword('');
+                  setConfirmPassword('');
+                }}
+                className="min-h-[38px] px-3 rounded-xl border border-white/20 text-xs text-white/80 cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          </form>
+        ) : (
+          <div className="rounded-2xl bg-black/35 border border-white/15 p-4 text-left space-y-3">
+            {!adultUnlocked && (
+              <div>
+                <label className="block text-[11px] font-medium text-white/75 mb-1">
+                  Enter Adult Password to grant extra time
+                </label>
+                <div className="relative">
+                  <input
+                    type={showPw ? 'text' : 'password'}
+                    autoComplete="current-password"
+                    maxLength={128}
+                    autoFocus
+                    value={password}
+                    onChange={(e) => {
+                      setPassword(e.target.value);
+                      if (error) setError('');
+                    }}
+                    placeholder="Adult Password"
+                    className="w-full min-h-[40px] rounded-xl border border-white/20 bg-white/10 pl-3 pr-10 text-sm text-white placeholder:text-white/40"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPw((v) => !v)}
+                    aria-label={showPw ? 'Hide password' : 'Show password'}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 min-h-[32px] min-w-[32px] flex items-center justify-center text-white/70 hover:text-white cursor-pointer"
+                  >
+                    {showPw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+              </div>
             )}
 
             {error && <p className="text-xs font-medium text-coral">{error}</p>}
@@ -200,9 +316,10 @@ export const TimeLimitOverlay: React.FC = () => {
               <button
                 type="button"
                 onClick={() => {
-                  setShowPinBox(false);
+                  setShowPasswordBox(false);
                   setError('');
-                  setPin('');
+                  setPassword('');
+                  setConfirmPassword('');
                 }}
                 className="min-h-[38px] px-3 rounded-xl border border-white/20 text-xs text-white/80 cursor-pointer"
               >

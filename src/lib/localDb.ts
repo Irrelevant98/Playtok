@@ -478,6 +478,31 @@ export const localStore = {
     putOne(STORES.accessibilityPreferences, p),
 };
 
+export async function wipeAllLocalPlaygroundData(): Promise<void> {
+  const db = await openDb();
+  if (db) {
+    const storeNames = Object.values(STORES);
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(storeNames, 'readwrite');
+      for (const storeName of storeNames) {
+        tx.objectStore(storeName).clear();
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+  if (typeof window !== 'undefined' && window.localStorage) {
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const k = window.localStorage.key(i);
+      if (k && k.startsWith('kp_')) {
+        keysToRemove.push(k);
+      }
+    }
+    keysToRemove.forEach((k) => window.localStorage.removeItem(k));
+  }
+}
+
 export async function getStorageEstimate(): Promise<{usedBytes: number; quotaBytes: number}> {
   if (typeof navigator !== 'undefined' && navigator.storage && navigator.storage.estimate) {
     try {
@@ -493,7 +518,7 @@ export async function getStorageEstimate(): Promise<{usedBytes: number; quotaByt
   return {usedBytes: 0, quotaBytes: 0};
 }
 
-// ---- Web Crypto PBKDF2 Salted Adult Passcode Helpers (No Hardcoded PINs!) ----
+// ---- Web Crypto PBKDF2 Salted Adult Password Helpers ----
 function bytesToHex(bytes: Uint8Array): string {
   return Array.from(bytes)
     .map((b) => b.toString(16).padStart(2, '0'))
@@ -508,9 +533,32 @@ function hexToBytes(hex: string): Uint8Array {
   return bytes;
 }
 
-export async function hashAdultPasscode(
-  passcode: string,
+export function validateAdultPasswordStrength(password: string): {
+  valid: boolean;
+  message?: string;
+} {
+  const clean = password.trim();
+  if (clean.length < 8) {
+    return {valid: false, message: 'Password must be at least 8 characters long.'};
+  }
+  if (clean.length > 128) {
+    return {valid: false, message: 'Password must be 128 characters or fewer.'};
+  }
+  const hasLetter = /[a-zA-Z]/.test(clean);
+  const hasNumberOrSymbol = /[0-9!@#$%^&*()_+\-=[\]{};':"\\|,.<>/?~`]/.test(clean);
+  if (clean.length < 12 && (!hasLetter || !hasNumberOrSymbol)) {
+    return {
+      valid: false,
+      message: 'Use letters and numbers (or a passphrase of 12+ characters).',
+    };
+  }
+  return {valid: true};
+}
+
+async function derivePbkdf2Hash(
+  secret: string,
   saltHex?: string,
+  iterations = 150000,
 ): Promise<{hash: string; salt: string}> {
   const enc = new TextEncoder();
   const saltBytes = saltHex
@@ -518,7 +566,7 @@ export async function hashAdultPasscode(
     : crypto.getRandomValues(new Uint8Array(16));
   const keyMaterial = await crypto.subtle.importKey(
     'raw',
-    enc.encode(passcode),
+    enc.encode(secret),
     {name: 'PBKDF2'},
     false,
     ['deriveBits'],
@@ -527,7 +575,7 @@ export async function hashAdultPasscode(
     {
       name: 'PBKDF2',
       salt: saltBytes.buffer as ArrayBuffer,
-      iterations: 100000,
+      iterations,
       hash: 'SHA-256',
     },
     keyMaterial,
@@ -539,16 +587,61 @@ export async function hashAdultPasscode(
   };
 }
 
-export async function verifyAdultPasscode(
-  passcode: string,
-  storedHash: string,
-  storedSalt: string,
-): Promise<boolean> {
-  const computed = await hashAdultPasscode(passcode, storedSalt);
-  if (computed.hash.length !== storedHash.length) return false;
+function timingSafeHexEqual(a: string, b: string): boolean {
+  if (a.length !== b.length || a.length === 0) return false;
   let diff = 0;
-  for (let i = 0; i < computed.hash.length; i++) {
-    diff |= computed.hash.charCodeAt(i) ^ storedHash.charCodeAt(i);
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   }
   return diff === 0;
 }
+
+export async function hashAdultPassword(
+  password: string,
+  saltHex?: string,
+): Promise<{hash: string; salt: string}> {
+  return derivePbkdf2Hash(password.trim(), saltHex, 150000);
+}
+
+export async function verifyAdultPassword(
+  password: string,
+  storedHash: string,
+  storedSalt: string,
+  iterations = 150000,
+): Promise<boolean> {
+  const computed = await derivePbkdf2Hash(password.trim(), storedSalt, iterations);
+  return timingSafeHexEqual(computed.hash, storedHash);
+}
+
+export async function verifyStoredAdultPassword(
+  candidate: string,
+  settings: Pick<
+    HouseholdSettings,
+    'adultPasswordHash' | 'adultPasswordSalt' | 'adultPasscodeHash' | 'adultPasscodeSalt'
+  >,
+): Promise<{valid: boolean; needsMigration: boolean}> {
+  if (settings.adultPasswordHash && settings.adultPasswordSalt) {
+    const valid = await verifyAdultPassword(
+      candidate,
+      settings.adultPasswordHash,
+      settings.adultPasswordSalt,
+      150000,
+    );
+    return {valid, needsMigration: false};
+  }
+  if (settings.adultPasscodeHash && settings.adultPasscodeSalt) {
+    const valid = await verifyAdultPassword(
+      candidate,
+      settings.adultPasscodeHash,
+      settings.adultPasscodeSalt,
+      100000,
+    );
+    return {valid, needsMigration: valid};
+  }
+  return {valid: false, needsMigration: false};
+}
+
+// Legacy aliases preserved only if referenced elsewhere
+export const hashAdultPasscode = hashAdultPassword;
+export const verifyAdultPasscode = (passcode: string, storedHash: string, storedSalt: string) =>
+  verifyAdultPassword(passcode, storedHash, storedSalt, 100000);

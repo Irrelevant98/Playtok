@@ -91,6 +91,10 @@ export interface CloudScreenTimeSettings {
   quietHoursEnabled: boolean;
   quietHoursStart: string;
   quietHoursEnd: string;
+  screenTimeDateKey?: string;
+  screenTimeUsedSeconds?: number;
+  screenTimeBonusMinutes?: number;
+  screenTimeQuietOverrideDate?: string;
 }
 
 export async function fetchCloudSnapshot(uid: string): Promise<{
@@ -489,6 +493,7 @@ export async function fetchCloudSnapshot(uid: string): Promise<{
         notifyOnEdits: Boolean(p.notifyOnEdits),
         notifyOnModerationAlerts: Boolean(p.notifyOnModerationAlerts),
       };
+      const dateRx = /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/;
       screenTimeSettings = {
         dailyTimeLimitMinutes: Math.min(480, Math.max(0, Number(p.dailyTimeLimitMinutes ?? 0))),
         quietHoursEnabled: Boolean(p.quietHoursEnabled),
@@ -500,6 +505,23 @@ export async function fetchCloudSnapshot(uid: string): Promise<{
           typeof p.quietHoursEnd === 'string' && timeRx.test(p.quietHoursEnd)
             ? p.quietHoursEnd
             : '07:00',
+        screenTimeDateKey:
+          typeof p.screenTimeDateKey === 'string' && dateRx.test(p.screenTimeDateKey)
+            ? p.screenTimeDateKey
+            : undefined,
+        screenTimeUsedSeconds:
+          typeof p.screenTimeUsedSeconds === 'number'
+            ? Math.min(86400, Math.max(0, p.screenTimeUsedSeconds))
+            : undefined,
+        screenTimeBonusMinutes:
+          typeof p.screenTimeBonusMinutes === 'number'
+            ? Math.min(480, Math.max(0, p.screenTimeBonusMinutes))
+            : undefined,
+        screenTimeQuietOverrideDate:
+          typeof p.screenTimeQuietOverrideDate === 'string' &&
+          dateRx.test(p.screenTimeQuietOverrideDate)
+            ? p.screenTimeQuietOverrideDate
+            : undefined,
       };
     }
 
@@ -760,6 +782,19 @@ export async function syncChildToCloud(child: ChildProfile): Promise<void> {
   }
 }
 
+export async function deleteCloudChild(childId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'children', childId));
+    try {
+      await deleteDoc(doc(db, 'accessibilityPreferences', childId));
+    } catch {
+      // Accessibility doc may not exist in cloud if defaults were never customized
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `children/${childId}`);
+  }
+}
+
 export async function syncSharedPostToCloud(post: SharedPost): Promise<void> {
   const ref = doc(db, 'sharedPosts', post.postId);
   const clampedExp = Math.min(
@@ -886,9 +921,54 @@ export async function updateCloudPostModeration(
 
 export async function deleteCloudPost(postId: string): Promise<void> {
   try {
-    await deleteDoc(doc(db, 'sharedPosts', postId));
+    const [commentsSnap, likesSnap] = await Promise.all([
+      getDocs(query(collection(db, 'sharedPosts', postId, 'comments'), limit(200))),
+      getDocs(query(collection(db, 'sharedPosts', postId, 'likes'), limit(200))),
+    ]);
+    const batch = writeBatch(db);
+    commentsSnap.docs.forEach((d) => batch.delete(d.ref));
+    likesSnap.docs.forEach((d) => batch.delete(d.ref));
+    batch.delete(doc(db, 'sharedPosts', postId));
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `sharedPosts/${postId}`);
+  }
+}
+
+export async function toggleCloudPostLike(
+  postId: string,
+  actorUid: string,
+  actorName: string,
+  nextLiked: boolean,
+): Promise<void> {
+  const postRef = doc(db, 'sharedPosts', postId);
+  const likeRef = doc(db, 'sharedPosts', postId, 'likes', actorUid);
+  try {
+    const existingLike = await getDoc(likeRef);
+    const batch = writeBatch(db);
+    if (nextLiked && !existingLike.exists()) {
+      batch.set(likeRef, {
+        likeId: actorUid,
+        postId,
+        actorUid,
+        actorName: actorName.slice(0, 40) || 'Friend',
+        createdAt: serverTimestamp(),
+      });
+      batch.update(postRef, {
+        likesCount: increment(1),
+        updatedAt: serverTimestamp(),
+      });
+      await batch.commit();
+    } else if (!nextLiked && existingLike.exists()) {
+      batch.delete(likeRef);
+      batch.update(postRef, {
+        likesCount: increment(-1),
+        updatedAt: serverTimestamp(),
+      });
+      await batch.commit();
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `sharedPosts/${postId}/likes/${actorUid}`);
   }
 }
 
@@ -947,6 +1027,23 @@ export async function deleteCloudSite(siteId: string): Promise<void> {
   }
 }
 
+function generateSecureShortCode(): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = new Uint8Array(8);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  let code = '';
+  for (let i = 0; i < bytes.length; i++) {
+    code += alphabet[bytes[i] % alphabet.length];
+  }
+  return `KP-${code}`;
+}
+
 export async function createCloudQrInvitation(
   uid: string,
   familyId: string,
@@ -955,11 +1052,11 @@ export async function createCloudQrInvitation(
   ttlHours = 24,
 ): Promise<QrInvitation> {
   const inviteId = makeSafeId('inv');
-  const shortNum = Math.floor(1000 + Math.random() * 9000);
-  const shortCode = `KP-${shortNum}`;
+  const shortCode = generateSecureShortCode();
   const expiresAtMs = Date.now() + Math.min(48, Math.max(1, ttlHours)) * 60 * 60 * 1000;
   try {
-    await setDoc(doc(db, 'qrInvitations', inviteId), {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'qrInvitations', inviteId), {
       inviteId,
       inviteType,
       shortCode,
@@ -972,6 +1069,14 @@ export async function createCloudQrInvitation(
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
+    batch.set(doc(db, 'qrCodeIndex', shortCode), {
+      shortCode,
+      inviteId,
+      createdByAdultUid: uid,
+      expiresAtMs,
+      createdAt: serverTimestamp(),
+    });
+    await batch.commit();
     return {
       inviteId,
       inviteType,
@@ -1004,6 +1109,16 @@ export async function redeemCloudQrInvitation(
   const shortCode = (lookup.shortCode || '').trim().toUpperCase();
 
   try {
+    if (!invId && shortCode && /^KP-[A-Z0-9]{4,12}$/.test(shortCode)) {
+      const idxSnap = await getDoc(doc(db, 'qrCodeIndex', shortCode));
+      if (idxSnap.exists()) {
+        const idxData = idxSnap.data();
+        if (typeof idxData.inviteId === 'string') {
+          invId = idxData.inviteId;
+        }
+      }
+    }
+
     let snap = invId ? await getDoc(doc(db, 'qrInvitations', invId)) : null;
 
     if ((!snap || !snap.exists()) && shortCode) {
@@ -1023,13 +1138,15 @@ export async function redeemCloudQrInvitation(
 
     if (!snap || !snap.exists()) throw new Error('Invitation not found or expired.');
     const data = snap.data();
-    const invRef = doc(db, 'qrInvitations', invId || snap.id);
+    const resolvedInviteId = invId || snap.id;
+    const invRef = doc(db, 'qrInvitations', resolvedInviteId);
     if (data.used) throw new Error('This single-use QR invitation has already been used.');
     if (Number(data.expiresAtMs) <= Date.now()) {
       throw new Error('This QR invitation has expired. Ask the family to create a new one.');
     }
 
-    await updateDoc(invRef, {
+    const batch = writeBatch(db);
+    batch.update(invRef, {
       used: true,
       usedByAdultUid: currentUid,
       updatedAt: serverTimestamp(),
@@ -1051,7 +1168,7 @@ export async function redeemCloudQrInvitation(
 
     if (data.inviteType === 'child_to_child') {
       const requestId = makeSafeId('fr');
-      await setDoc(doc(db, 'friendRequests', requestId), {
+      batch.set(doc(db, 'friendRequests', requestId), {
         requestId,
         inviteId: data.inviteId,
         requesterAdultUid: currentUid,
@@ -1070,6 +1187,7 @@ export async function redeemCloudQrInvitation(
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+      await batch.commit();
       return {
         invitation,
         friendRequest: {
@@ -1094,6 +1212,7 @@ export async function redeemCloudQrInvitation(
       };
     }
 
+    await batch.commit();
     return {invitation};
   } catch (error) {
     if (error instanceof Error && error.message.includes('invitation')) throw error;
@@ -1439,26 +1558,51 @@ export async function syncModerationPolicyToCloud(
       ? screenTime.quietHoursEnd
       : '07:00';
 
+  const dateRx = /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/;
+  const payload: Record<string, unknown> = {
+    ownerAdultUid: adultUid,
+    customRestrictedWords: policy.customRestrictedWords.slice(0, 200),
+    blockInsults: policy.blockInsults,
+    blockThreats: policy.blockThreats,
+    blockPersonalInfo: policy.blockPersonalInfo,
+    useCustomDictionary: policy.useCustomDictionary,
+    autoAction: policy.autoAction,
+    maxCommentLength: Math.min(500, Math.max(40, policy.maxCommentLength)),
+    browserPushEnabled: prefs.browserPushEnabled,
+    notifyOnNormalComments: prefs.notifyOnNormalComments,
+    notifyOnEdits: prefs.notifyOnEdits,
+    notifyOnModerationAlerts: prefs.notifyOnModerationAlerts,
+    dailyTimeLimitMinutes,
+    quietHoursEnabled,
+    quietHoursStart,
+    quietHoursEnd,
+    updatedAt: serverTimestamp(),
+  };
+  if (screenTime?.screenTimeDateKey && dateRx.test(screenTime.screenTimeDateKey)) {
+    payload.screenTimeDateKey = screenTime.screenTimeDateKey;
+  }
+  if (typeof screenTime?.screenTimeUsedSeconds === 'number') {
+    payload.screenTimeUsedSeconds = Math.min(
+      86400,
+      Math.max(0, Math.round(screenTime.screenTimeUsedSeconds)),
+    );
+  }
+  if (typeof screenTime?.screenTimeBonusMinutes === 'number') {
+    payload.screenTimeBonusMinutes = Math.min(
+      480,
+      Math.max(0, Math.round(screenTime.screenTimeBonusMinutes)),
+    );
+  }
+  if (
+    screenTime?.screenTimeQuietOverrideDate !== undefined &&
+    (screenTime.screenTimeQuietOverrideDate === '' ||
+      dateRx.test(screenTime.screenTimeQuietOverrideDate))
+  ) {
+    payload.screenTimeQuietOverrideDate = screenTime.screenTimeQuietOverrideDate;
+  }
+
   try {
-    await setDoc(doc(db, 'moderationPolicies', adultUid), {
-      ownerAdultUid: adultUid,
-      customRestrictedWords: policy.customRestrictedWords.slice(0, 200),
-      blockInsults: policy.blockInsults,
-      blockThreats: policy.blockThreats,
-      blockPersonalInfo: policy.blockPersonalInfo,
-      useCustomDictionary: policy.useCustomDictionary,
-      autoAction: policy.autoAction,
-      maxCommentLength: Math.min(500, Math.max(40, policy.maxCommentLength)),
-      browserPushEnabled: prefs.browserPushEnabled,
-      notifyOnNormalComments: prefs.notifyOnNormalComments,
-      notifyOnEdits: prefs.notifyOnEdits,
-      notifyOnModerationAlerts: prefs.notifyOnModerationAlerts,
-      dailyTimeLimitMinutes,
-      quietHoursEnabled,
-      quietHoursStart,
-      quietHoursEnd,
-      updatedAt: serverTimestamp(),
-    });
+    await setDoc(doc(db, 'moderationPolicies', adultUid), payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `moderationPolicies/${adultUid}`);
   }
@@ -1802,5 +1946,142 @@ export async function syncAccessibilityPrefsToCloud(
       OperationType.WRITE,
       `accessibilityPreferences/${prefs.childId}`,
     );
+  }
+}
+
+export async function deleteAllCloudHouseholdData(uid: string, familyId: string): Promise<void> {
+  try {
+    const refsToDelete: ReturnType<typeof doc>[] = [];
+    const seenPaths = new Set<string>();
+    const enqueue = (ref: ReturnType<typeof doc>) => {
+      if (!seenPaths.has(ref.path)) {
+        seenPaths.add(ref.path);
+        refsToDelete.push(ref);
+      }
+    };
+
+    const [
+      childSnap,
+      a11ySnap,
+      postSnap,
+      siteSnap,
+      invSnap,
+      frReqSnap,
+      frRecSnap,
+      auditSnap,
+      mediaSnap,
+      mediaCommentSnap,
+      adultNotifSnap,
+      shareSendSnap,
+      shareRecSnap,
+      childNotifSnap,
+      storySnap,
+      delivSendSnap,
+      delivRecSnap,
+      historySnap,
+      blockedSnap,
+    ] = await Promise.all([
+      getDocs(query(collection(db, 'children'), where('ownerAdultUid', '==', uid), limit(100))),
+      getDocs(
+        query(collection(db, 'accessibilityPreferences'), where('ownerAdultUid', '==', uid), limit(100)),
+      ),
+      getDocs(query(collection(db, 'sharedPosts'), where('ownerAdultUid', '==', uid), limit(200))),
+      getDocs(query(collection(db, 'approvedSites'), where('ownerAdultUid', '==', uid), limit(200))),
+      getDocs(
+        query(collection(db, 'qrInvitations'), where('createdByAdultUid', '==', uid), limit(200)),
+      ),
+      getDocs(
+        query(collection(db, 'friendRequests'), where('requesterAdultUid', '==', uid), limit(200)),
+      ),
+      getDocs(
+        query(collection(db, 'friendRequests'), where('recipientAdultUid', '==', uid), limit(200)),
+      ),
+      getDocs(query(collection(db, 'auditEvents'), where('ownerAdultUid', '==', uid), limit(200))),
+      getDocs(query(collection(db, 'curatedMedia'), where('ownerAdultUid', '==', uid), limit(200))),
+      getDocs(query(collection(db, 'mediaComments'), where('ownerAdultUid', '==', uid), limit(200))),
+      getDocs(
+        query(collection(db, 'adultNotifications'), where('ownerAdultUid', '==', uid), limit(200)),
+      ),
+      getDocs(
+        query(collection(db, 'sharedVideoShares'), where('senderAdultUid', '==', uid), limit(200)),
+      ),
+      getDocs(
+        query(collection(db, 'sharedVideoShares'), where('recipientAdultUid', '==', uid), limit(200)),
+      ),
+      getDocs(
+        query(collection(db, 'childNotifications'), where('ownerAdultUid', '==', uid), limit(200)),
+      ),
+      getDocs(query(collection(db, 'stories'), where('creatorAdultUid', '==', uid), limit(200))),
+      getDocs(
+        query(collection(db, 'storyDeliveries'), where('senderAdultUid', '==', uid), limit(200)),
+      ),
+      getDocs(
+        query(collection(db, 'storyDeliveries'), where('recipientAdultUid', '==', uid), limit(200)),
+      ),
+      getDocs(query(collection(db, 'approvalHistory'), where('ownerAdultUid', '==', uid), limit(200))),
+      getDocs(query(collection(db, 'blockedAccounts'), where('ownerAdultUid', '==', uid), limit(200))),
+    ]);
+
+    for (const postDoc of postSnap.docs) {
+      const [cSnap, lSnap] = await Promise.all([
+        getDocs(query(collection(db, 'sharedPosts', postDoc.id, 'comments'), limit(200))),
+        getDocs(query(collection(db, 'sharedPosts', postDoc.id, 'likes'), limit(200))),
+      ]);
+      cSnap.docs.forEach((d) => enqueue(d.ref));
+      lSnap.docs.forEach((d) => enqueue(d.ref));
+      enqueue(postDoc.ref);
+    }
+
+    for (const invDoc of invSnap.docs) {
+      const sc = invDoc.data().shortCode;
+      if (typeof sc === 'string' && /^KP-[A-Z0-9]{4,12}$/.test(sc)) {
+        enqueue(doc(db, 'qrCodeIndex', sc));
+      }
+      enqueue(invDoc.ref);
+    }
+
+    [
+      childSnap,
+      a11ySnap,
+      siteSnap,
+      frReqSnap,
+      frRecSnap,
+      auditSnap,
+      mediaSnap,
+      mediaCommentSnap,
+      adultNotifSnap,
+      shareSendSnap,
+      shareRecSnap,
+      childNotifSnap,
+      storySnap,
+      delivSendSnap,
+      delivRecSnap,
+      historySnap,
+      blockedSnap,
+    ].forEach((snap) => snap.docs.forEach((d) => enqueue(d.ref)));
+
+    const policyRef = doc(db, 'moderationPolicies', uid);
+    const policySnap = await getDoc(policyRef);
+    if (policySnap.exists()) enqueue(policyRef);
+
+    if (familyId && familyId !== 'local_family') {
+      const famRef = doc(db, 'families', familyId);
+      const famSnap = await getDoc(famRef);
+      if (famSnap.exists() && famSnap.data().ownerUid === uid) {
+        enqueue(famRef);
+      }
+    }
+
+    const adultRef = doc(db, 'adults', uid);
+    const adultSnap = await getDoc(adultRef);
+    if (adultSnap.exists()) enqueue(adultRef);
+
+    for (let i = 0; i < refsToDelete.length; i += 350) {
+      const batch = writeBatch(db);
+      refsToDelete.slice(i, i + 350).forEach((r) => batch.delete(r));
+      await batch.commit();
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `household/${uid}`);
   }
 }

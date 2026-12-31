@@ -84,15 +84,16 @@ export const InboxSection: React.FC = () => {
     [friendRequests],
   );
 
-  // Recent published comments from the approved friend circle (never shows blocked items or moderation notes!)
-  const recentCircleComments = useMemo(
-    () =>
-      mediaComments
-        .filter((c) => c.status === 'published')
-        .sort((a, b) => b.createdAtMs - a.createdAtMs)
-        .slice(0, 12),
-    [mediaComments],
-  );
+  // Recent published comments on playable curated media in the active household (never shows blocked/held items!)
+  const recentCircleComments = useMemo(() => {
+    const playableMediaIds = new Set(
+      curatedMedia.filter((m) => isCuratedMediaPlayableForChild(m)).map((m) => m.mediaId),
+    );
+    return mediaComments
+      .filter((c) => c.status === 'published' && playableMediaIds.has(c.mediaId))
+      .sort((a, b) => b.createdAtMs - a.createdAtMs)
+      .slice(0, 12);
+  }, [mediaComments, curatedMedia]);
 
   const filteredActivity = useMemo(() => {
     return activity

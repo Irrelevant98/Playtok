@@ -24,10 +24,6 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
-    function isAdmin() {
-      return isVerifiedUser() && request.auth.token.email == 'SamDavis798@gmail.com';
-    }
-
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
@@ -38,6 +34,10 @@ service cloud.firestore {
 
     function isValidNonEmptyStr(val, maxLen) {
       return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function isValidDateKey(val) {
+      return val is string && (val == '' || val.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$'));
     }
 
     function isBoundedStringList(arr, maxLen) {
@@ -116,6 +116,14 @@ service cloud.firestore {
       let famPath = /databases/$(database)/documents/families/$(familyId);
       return request.auth.uid == ownerUid
         || (exists(famPath) && request.auth.uid in get(famPath).data.memberAdultUids);
+    }
+
+    function isPostReadableByCircle(postId) {
+      let postPath = /databases/$(database)/documents/sharedPosts/$(postId);
+      return exists(postPath)
+        && get(postPath).data.approvalStatus == 'approved'
+        && (get(postPath).data.isKeepsake == true || get(postPath).data.expiresAtMs > request.time.toMillis())
+        && request.auth.uid in get(postPath).data.allowedAdultUids;
     }
 
     function existingVersion(data) {
@@ -212,6 +220,7 @@ service cloud.firestore {
         && data.inviteId == inviteId
         && data.inviteType in ['adult_to_child', 'child_to_child', 'adult_to_adult']
         && isValidNonEmptyStr(data.shortCode, 16)
+        && data.shortCode.matches('^KP-[A-Z0-9]{4,12}$')
         && isValidId(data.createdByAdultUid)
         && isValidId(data.familyId)
         && isValidNonEmptyStr(data.label, 60)
@@ -220,6 +229,17 @@ service cloud.firestore {
         && data.expiresAtMs is number
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidQrCodeIndex(data, shortCode) {
+      return data.keys().hasAll(['shortCode', 'inviteId', 'createdByAdultUid', 'expiresAtMs', 'createdAt'])
+        && data.keys().hasOnly(['shortCode', 'inviteId', 'createdByAdultUid', 'expiresAtMs', 'createdAt'])
+        && data.shortCode == shortCode
+        && shortCode.matches('^KP-[A-Z0-9]{4,12}$')
+        && isValidId(data.inviteId)
+        && isValidId(data.createdByAdultUid)
+        && data.expiresAtMs is number
+        && data.createdAt is timestamp;
     }
 
     function isValidChildAccessibilityPrefs(data, childId) {
@@ -396,7 +416,7 @@ service cloud.firestore {
 
     function isValidModerationPolicy(data, adultUid) {
       return data.keys().hasAll(['ownerAdultUid', 'customRestrictedWords', 'blockInsults', 'blockThreats', 'blockPersonalInfo', 'useCustomDictionary', 'autoAction', 'maxCommentLength', 'browserPushEnabled', 'notifyOnNormalComments', 'notifyOnEdits', 'notifyOnModerationAlerts', 'dailyTimeLimitMinutes', 'quietHoursEnabled', 'quietHoursStart', 'quietHoursEnd', 'updatedAt'])
-        && data.keys().hasOnly(['ownerAdultUid', 'customRestrictedWords', 'blockInsults', 'blockThreats', 'blockPersonalInfo', 'useCustomDictionary', 'autoAction', 'maxCommentLength', 'browserPushEnabled', 'notifyOnNormalComments', 'notifyOnEdits', 'notifyOnModerationAlerts', 'dailyTimeLimitMinutes', 'quietHoursEnabled', 'quietHoursStart', 'quietHoursEnd', 'updatedAt'])
+        && data.keys().hasOnly(['ownerAdultUid', 'customRestrictedWords', 'blockInsults', 'blockThreats', 'blockPersonalInfo', 'useCustomDictionary', 'autoAction', 'maxCommentLength', 'browserPushEnabled', 'notifyOnNormalComments', 'notifyOnEdits', 'notifyOnModerationAlerts', 'dailyTimeLimitMinutes', 'quietHoursEnabled', 'quietHoursStart', 'quietHoursEnd', 'screenTimeDateKey', 'screenTimeUsedSeconds', 'screenTimeBonusMinutes', 'screenTimeQuietOverrideDate', 'updatedAt'])
         && data.ownerAdultUid == adultUid
         && isBoundedStringList(data.customRestrictedWords, 200)
         && data.blockInsults is bool
@@ -413,6 +433,10 @@ service cloud.firestore {
         && data.quietHoursEnabled is bool
         && data.quietHoursStart is string && data.quietHoursStart.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$')
         && data.quietHoursEnd is string && data.quietHoursEnd.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$')
+        && (!('screenTimeDateKey' in data) || isValidDateKey(data.screenTimeDateKey))
+        && (!('screenTimeUsedSeconds' in data) || (data.screenTimeUsedSeconds is number && data.screenTimeUsedSeconds >= 0 && data.screenTimeUsedSeconds <= 86400))
+        && (!('screenTimeBonusMinutes' in data) || (data.screenTimeBonusMinutes is number && data.screenTimeBonusMinutes >= 0 && data.screenTimeBonusMinutes <= 480))
+        && (!('screenTimeQuietOverrideDate' in data) || isValidDateKey(data.screenTimeQuietOverrideDate))
         && data.updatedAt is timestamp;
     }
 
@@ -564,8 +588,8 @@ service cloud.firestore {
 
     // ---- 1. Adult Profiles (Strict PII Isolation) ----
     match /adults/{adultUid} {
-      allow get: if isVerifiedUser() && isValidId(adultUid) && (request.auth.uid == adultUid || isAdmin());
-      allow list: if isAdmin();
+      allow get: if isVerifiedUser() && isValidId(adultUid) && request.auth.uid == adultUid;
+      allow list: if false;
       allow create: if isVerifiedUser()
         && isValidId(adultUid)
         && isValidAdultProfile(incoming(), adultUid)
@@ -574,18 +598,18 @@ service cloud.firestore {
       allow update: if isVerifiedUser()
         && isValidId(adultUid)
         && isValidAdultProfile(incoming(), adultUid)
-        && (request.auth.uid == adultUid || isAdmin())
+        && request.auth.uid == adultUid
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'defaultExpirationDays', 'requireContentApproval', 'allowExternalLinks', 'updatedAt']);
-      allow delete: if isAdmin();
+      allow delete: if isVerifiedUser() && isValidId(adultUid) && request.auth.uid == adultUid;
     }
 
     // ---- 2. Families ----
     match /families/{familyId} {
-      allow get: if isVerifiedUser() && isValidId(familyId) && (request.auth.uid in existing().memberAdultUids || isAdmin());
-      allow list: if isVerifiedUser() && (request.auth.uid in resource.data.memberAdultUids || isAdmin());
+      allow get: if isVerifiedUser() && isValidId(familyId) && request.auth.uid in existing().memberAdultUids;
+      allow list: if isVerifiedUser() && request.auth.uid in resource.data.memberAdultUids;
       allow create: if isVerifiedUser()
         && isValidId(familyId)
         && isValidFamily(incoming(), familyId)
@@ -596,18 +620,18 @@ service cloud.firestore {
       allow update: if isVerifiedUser()
         && isValidId(familyId)
         && isValidFamily(incoming(), familyId)
-        && (existing().ownerUid == request.auth.uid || isAdmin())
+        && existing().ownerUid == request.auth.uid
         && incoming().ownerUid == existing().ownerUid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'memberAdultUids', 'updatedAt']);
-      allow delete: if isVerifiedUser() && isValidId(familyId) && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow delete: if isVerifiedUser() && isValidId(familyId) && existing().ownerUid == request.auth.uid;
     }
 
     // ---- 3. Child Profiles ----
     match /children/{childId} {
-      allow get: if isVerifiedUser() && isValidId(childId) && (existing().ownerAdultUid == request.auth.uid || isAdmin());
-      allow list: if isVerifiedUser() && (resource.data.ownerAdultUid == request.auth.uid || isAdmin());
+      allow get: if isVerifiedUser() && isValidId(childId) && existing().ownerAdultUid == request.auth.uid;
+      allow list: if isVerifiedUser() && resource.data.ownerAdultUid == request.auth.uid;
       allow create: if isVerifiedUser()
         && isValidId(childId)
         && isValidChildProfile(incoming(), childId)
@@ -617,20 +641,19 @@ service cloud.firestore {
       allow update: if isVerifiedUser()
         && isValidId(childId)
         && isValidChildProfile(incoming(), childId)
-        && (existing().ownerAdultUid == request.auth.uid || isAdmin())
+        && existing().ownerAdultUid == request.auth.uid
         && incoming().ownerAdultUid == existing().ownerAdultUid
         && incoming().familyId == existing().familyId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'avatarColor', 'avatarInitial', 'ageGroup', 'sharingEnabled', 'commentsEnabled', 'externalLinksEnabled', 'defaultExpirationDays', 'updatedAt']);
-      allow delete: if isVerifiedUser() && isValidId(childId) && (existing().ownerAdultUid == request.auth.uid || isAdmin());
+      allow delete: if isVerifiedUser() && isValidId(childId) && existing().ownerAdultUid == request.auth.uid;
     }
 
     // ---- 4. Shared Posts (Mandatory Parental Approval + Fail-Closed Visibility + Edit Resets Approval) ----
     match /sharedPosts/{postId} {
       allow get: if isVerifiedUser() && isValidId(postId) && (
-        isAdmin()
-        || isAuthorizedAdultForFamily(existing().familyId, existing().ownerAdultUid)
+        isAuthorizedAdultForFamily(existing().familyId, existing().ownerAdultUid)
         || (
           request.auth.uid in existing().allowedAdultUids
           && existing().approvalStatus == 'approved'
@@ -638,8 +661,7 @@ service cloud.firestore {
         )
       );
       allow list: if isVerifiedUser() && (
-        isAdmin()
-        || resource.data.ownerAdultUid == request.auth.uid
+        resource.data.ownerAdultUid == request.auth.uid
         || (
           request.auth.uid in resource.data.allowedAdultUids
           && resource.data.approvalStatus == 'approved'
@@ -673,9 +695,8 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          isAdmin()
           // Action 1: Edit & Resubmit — ALWAYS invalidates prior approval and resets to pending_approval
-          || (
+          (
             isAuthorizedAdultForFamily(existing().familyId, existing().ownerAdultUid)
             && incoming().approvalStatus == 'pending_approval'
             && incoming().version == existingVersion(existing()) + 1
@@ -703,33 +724,44 @@ service cloud.firestore {
             && hasLegacyApprovalMetadataBackfill(incoming(), existing())
             && incoming().diff(existing()).affectedKeys().hasOnly(['isKeepsake', 'copyKind', 'expiresAtMs', 'allowedAdultUids', 'version', 'reviewerNote', 'reviewReasonCategory', 'reviewedByAdultUid', 'reviewedByAdultName', 'reviewedAtMs', 'updatedAt'])
           )
-          // Action 4: Social counts ONLY on already-approved posts
+          // Action 4: Social counts ONLY on approved, non-expired posts with per-user like marker enforcement
           || (
             existing().approvalStatus == 'approved'
+            && (existing().isKeepsake == true || existing().expiresAtMs > request.time.toMillis())
             && request.auth.uid in existing().allowedAdultUids
+            && incoming().likesCount >= 0
+            && incoming().commentsCount >= 0
             && incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'commentsCount', 'updatedAt'])
             && (
-              (incoming().likesCount == existing().likesCount + 1 && incoming().commentsCount == existing().commentsCount)
-              || (incoming().likesCount == existing().likesCount - 1 && incoming().commentsCount == existing().commentsCount)
+              (
+                incoming().likesCount == existing().likesCount + 1
+                && incoming().commentsCount == existing().commentsCount
+                && !exists(/databases/$(database)/documents/sharedPosts/$(postId)/likes/$(request.auth.uid))
+                && existsAfter(/databases/$(database)/documents/sharedPosts/$(postId)/likes/$(request.auth.uid))
+              )
+              || (
+                incoming().likesCount == existing().likesCount - 1
+                && incoming().commentsCount == existing().commentsCount
+                && exists(/databases/$(database)/documents/sharedPosts/$(postId)/likes/$(request.auth.uid))
+                && !existsAfter(/databases/$(database)/documents/sharedPosts/$(postId)/likes/$(request.auth.uid))
+              )
               || (incoming().commentsCount == existing().commentsCount + 1 && incoming().likesCount == existing().likesCount)
             )
           )
         );
       allow delete: if isVerifiedUser() && isValidId(postId) && (
-        isAuthorizedAdultForFamily(existing().familyId, existing().ownerAdultUid) || isAdmin()
+        isAuthorizedAdultForFamily(existing().familyId, existing().ownerAdultUid)
       );
 
-      // Master Gate subcollection: Comments
+      // Master Gate subcollection: Comments (respects parent post approval & expiration)
       match /comments/{commentId} {
         allow get: if isVerifiedUser() && isValidId(postId) && isValidId(commentId) && (
-          isAdmin()
-          || get(/databases/$(database)/documents/sharedPosts/$(postId)).data.ownerAdultUid == request.auth.uid
-          || request.auth.uid in get(/databases/$(database)/documents/sharedPosts/$(postId)).data.allowedAdultUids
+          get(/databases/$(database)/documents/sharedPosts/$(postId)).data.ownerAdultUid == request.auth.uid
+          || isPostReadableByCircle(postId)
         );
         allow list: if isVerifiedUser() && (
-          isAdmin()
-          || get(/databases/$(database)/documents/sharedPosts/$(postId)).data.ownerAdultUid == request.auth.uid
-          || request.auth.uid in get(/databases/$(database)/documents/sharedPosts/$(postId)).data.allowedAdultUids
+          get(/databases/$(database)/documents/sharedPosts/$(postId)).data.ownerAdultUid == request.auth.uid
+          || isPostReadableByCircle(postId)
         );
         allow create: if isVerifiedUser()
           && isValidId(postId)
@@ -740,26 +772,26 @@ service cloud.firestore {
           && exists(/databases/$(database)/documents/sharedPosts/$(postId))
           && (
             get(/databases/$(database)/documents/sharedPosts/$(postId)).data.ownerAdultUid == request.auth.uid
-            || request.auth.uid in get(/databases/$(database)/documents/sharedPosts/$(postId)).data.allowedAdultUids
+            || isPostReadableByCircle(postId)
           )
           && getAfter(/databases/$(database)/documents/sharedPosts/$(postId)).data.commentsCount
             == get(/databases/$(database)/documents/sharedPosts/$(postId)).data.commentsCount + 1;
+        allow update: if false;
         allow delete: if isVerifiedUser() && isValidId(postId) && isValidId(commentId) && (
           existing().authorAdultUid == request.auth.uid
           || get(/databases/$(database)/documents/sharedPosts/$(postId)).data.ownerAdultUid == request.auth.uid
-          || isAdmin()
         );
       }
 
-      // Master Gate subcollection: Likes
+      // Master Gate subcollection: Likes (respects parent post approval & expiration)
       match /likes/{likeId} {
         allow get: if isVerifiedUser() && isValidId(postId) && isValidId(likeId) && (
-          isAdmin()
-          || request.auth.uid in get(/databases/$(database)/documents/sharedPosts/$(postId)).data.allowedAdultUids
+          get(/databases/$(database)/documents/sharedPosts/$(postId)).data.ownerAdultUid == request.auth.uid
+          || isPostReadableByCircle(postId)
         );
         allow list: if isVerifiedUser() && (
-          isAdmin()
-          || request.auth.uid in get(/databases/$(database)/documents/sharedPosts/$(postId)).data.allowedAdultUids
+          get(/databases/$(database)/documents/sharedPosts/$(postId)).data.ownerAdultUid == request.auth.uid
+          || isPostReadableByCircle(postId)
         );
         allow create: if isVerifiedUser()
           && isValidId(postId)
@@ -768,17 +800,21 @@ service cloud.firestore {
           && incoming().actorUid == request.auth.uid
           && likeId == request.auth.uid
           && incoming().createdAt == request.time
-          && request.auth.uid in get(/databases/$(database)/documents/sharedPosts/$(postId)).data.allowedAdultUids;
+          && isPostReadableByCircle(postId)
+          && getAfter(/databases/$(database)/documents/sharedPosts/$(postId)).data.likesCount
+            == get(/databases/$(database)/documents/sharedPosts/$(postId)).data.likesCount + 1;
+        allow update: if false;
         allow delete: if isVerifiedUser() && isValidId(postId) && isValidId(likeId) && (
-          existing().actorUid == request.auth.uid || isAdmin()
+          existing().actorUid == request.auth.uid
+          || get(/databases/$(database)/documents/sharedPosts/$(postId)).data.ownerAdultUid == request.auth.uid
         );
       }
     }
 
     // ---- 5. Adult-Managed Approved Explore Websites ----
     match /approvedSites/{siteId} {
-      allow get: if isVerifiedUser() && isValidId(siteId) && (existing().ownerAdultUid == request.auth.uid || isAdmin());
-      allow list: if isVerifiedUser() && (resource.data.ownerAdultUid == request.auth.uid || isAdmin());
+      allow get: if isVerifiedUser() && isValidId(siteId) && existing().ownerAdultUid == request.auth.uid;
+      allow list: if isVerifiedUser() && resource.data.ownerAdultUid == request.auth.uid;
       allow create: if isVerifiedUser()
         && isValidId(siteId)
         && isValidApprovedSite(incoming(), siteId)
@@ -788,26 +824,22 @@ service cloud.firestore {
       allow update: if isVerifiedUser()
         && isValidId(siteId)
         && isValidApprovedSite(incoming(), siteId)
-        && (existing().ownerAdultUid == request.auth.uid || isAdmin())
+        && existing().ownerAdultUid == request.auth.uid
         && incoming().ownerAdultUid == existing().ownerAdultUid
         && incoming().familyId == existing().familyId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'url', 'domain', 'category', 'description', 'embeddable', 'safeForAges', 'updatedAt']);
-      allow delete: if isVerifiedUser() && isValidId(siteId) && (existing().ownerAdultUid == request.auth.uid || isAdmin());
+      allow delete: if isVerifiedUser() && isValidId(siteId) && existing().ownerAdultUid == request.auth.uid;
     }
 
     // ---- 6. Single-Use Expiring QR Invitations (No PII / No Credentials) ----
     match /qrInvitations/{inviteId} {
       allow get: if isVerifiedUser() && isValidId(inviteId) && (
-        isAdmin()
-        || existing().createdByAdultUid == request.auth.uid
+        existing().createdByAdultUid == request.auth.uid
         || (existing().used == false && existing().expiresAtMs > request.time.toMillis())
       );
-      allow list: if isVerifiedUser() && (
-        isAdmin()
-        || resource.data.createdByAdultUid == request.auth.uid
-      );
+      allow list: if isVerifiedUser() && resource.data.createdByAdultUid == request.auth.uid;
       allow create: if isVerifiedUser()
         && isValidId(inviteId)
         && isValidQrInvitation(incoming(), inviteId)
@@ -832,22 +864,41 @@ service cloud.firestore {
         && incoming().used == true
         && incoming().usedByAdultUid == request.auth.uid
         && incoming().diff(existing()).affectedKeys().hasOnly(['used', 'usedByAdultUid', 'updatedAt']);
-      allow delete: if isVerifiedUser() && isValidId(inviteId) && (existing().createdByAdultUid == request.auth.uid || isAdmin());
+      allow delete: if isVerifiedUser() && isValidId(inviteId) && existing().createdByAdultUid == request.auth.uid;
+    }
+
+    // ---- 6b. Short-Code Index for Cross-Household QR Invitation Redemption ----
+    match /qrCodeIndex/{shortCode} {
+      allow get: if isVerifiedUser()
+        && isValidId(shortCode)
+        && shortCode.matches('^KP-[A-Z0-9]{4,12}$')
+        && existing().expiresAtMs > request.time.toMillis();
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isValidId(shortCode)
+        && isValidQrCodeIndex(incoming(), shortCode)
+        && incoming().createdByAdultUid == request.auth.uid
+        && incoming().expiresAtMs > request.time.toMillis()
+        && incoming().expiresAtMs <= request.time.toMillis() + (48 * 60 * 60 * 1000)
+        && incoming().createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/qrInvitations/$(incoming().inviteId))
+        && getAfter(/databases/$(database)/documents/qrInvitations/$(incoming().inviteId)).data.createdByAdultUid == request.auth.uid
+        && getAfter(/databases/$(database)/documents/qrInvitations/$(incoming().inviteId)).data.shortCode == shortCode;
+      allow update: if false;
+      allow delete: if isVerifiedUser() && isValidId(shortCode) && existing().createdByAdultUid == request.auth.uid;
     }
 
     // ---- 7. Dual-Consent Friend Requests (Adult Authorization + Independent Child Consent) ----
     match /friendRequests/{requestId} {
       allow get: if isVerifiedUser() && isValidId(requestId) && (
-        isAdmin()
-        || existing().requesterAdultUid == request.auth.uid
+        existing().requesterAdultUid == request.auth.uid
         || existing().recipientAdultUid == request.auth.uid
       );
       allow list: if isVerifiedUser() && (
-        isAdmin()
-        || resource.data.requesterAdultUid == request.auth.uid
+        resource.data.requesterAdultUid == request.auth.uid
         || resource.data.recipientAdultUid == request.auth.uid
       );
-      // QR scan / create ALWAYS starts pending with NO approvals and NO child consent
+      // QR scan / create ALWAYS starts pending with NO approvals and NO child consent, bound to a valid unused QR invite
       allow create: if isVerifiedUser()
         && isValidId(requestId)
         && isValidFriendRequest(incoming(), requestId)
@@ -863,7 +914,13 @@ service cloud.firestore {
         && incoming().blocked == false
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && exists(/databases/$(database)/documents/qrInvitations/$(incoming().inviteId));
+        && exists(/databases/$(database)/documents/qrInvitations/$(incoming().inviteId))
+        && get(/databases/$(database)/documents/qrInvitations/$(incoming().inviteId)).data.inviteType == 'child_to_child'
+        && get(/databases/$(database)/documents/qrInvitations/$(incoming().inviteId)).data.createdByAdultUid == incoming().recipientAdultUid
+        && get(/databases/$(database)/documents/qrInvitations/$(incoming().inviteId)).data.expiresAtMs > request.time.toMillis()
+        && get(/databases/$(database)/documents/qrInvitations/$(incoming().inviteId)).data.used == false
+        && getAfter(/databases/$(database)/documents/qrInvitations/$(incoming().inviteId)).data.used == true
+        && getAfter(/databases/$(database)/documents/qrInvitations/$(incoming().inviteId)).data.usedByAdultUid == request.auth.uid;
       allow update: if isVerifiedUser()
         && isValidId(requestId)
         && isValidFriendRequest(incoming(), requestId)
@@ -873,9 +930,8 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          isAdmin()
           // Never allow overriding a child's refusal or reactivating a closed/blocked request
-          || (
+          (
             !(existing().status in ['declined', 'revoked', 'withdrawn', 'blocked'])
             && !(existing().childDeclined == true && incoming().status in ['pending', 'approved'])
             && !(existingChildConsent(existing()) == 'declined' && incoming().recipientChildConsent != 'declined')
@@ -924,25 +980,26 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['adultAuthorizationStatus', 'recipientChildConsent', 'requesterChildWithdrawn', 'endedBy', 'blocked', 'status', 'updatedAt'])
           )
         );
-      allow delete: if isVerifiedUser() && isValidId(requestId) && (existing().requesterAdultUid == request.auth.uid || existing().recipientAdultUid == request.auth.uid || isAdmin());
+      allow delete: if isVerifiedUser() && isValidId(requestId) && (existing().requesterAdultUid == request.auth.uid || existing().recipientAdultUid == request.auth.uid);
     }
 
     // ---- 8. Adult Audit Events ----
     match /auditEvents/{eventId} {
-      allow get: if isVerifiedUser() && isValidId(eventId) && (existing().ownerAdultUid == request.auth.uid || isAdmin());
-      allow list: if isVerifiedUser() && (resource.data.ownerAdultUid == request.auth.uid || isAdmin());
+      allow get: if isVerifiedUser() && isValidId(eventId) && existing().ownerAdultUid == request.auth.uid;
+      allow list: if isVerifiedUser() && resource.data.ownerAdultUid == request.auth.uid;
       allow create: if isVerifiedUser()
         && isValidId(eventId)
         && isValidAuditEvent(incoming(), eventId)
         && incoming().ownerAdultUid == request.auth.uid
         && incoming().createdAt == request.time;
-      allow delete: if isVerifiedUser() && isValidId(eventId) && (existing().ownerAdultUid == request.auth.uid || isAdmin());
+      allow update: if false;
+      allow delete: if isVerifiedUser() && isValidId(eventId) && existing().ownerAdultUid == request.auth.uid;
     }
 
     // ---- 9. Adult-Managed Curated Video Library (External URLs & Direct Uploads) ----
     match /curatedMedia/{mediaId} {
-      allow get: if isVerifiedUser() && isValidId(mediaId) && (existing().ownerAdultUid == request.auth.uid || isAdmin());
-      allow list: if isVerifiedUser() && (resource.data.ownerAdultUid == request.auth.uid || isAdmin());
+      allow get: if isVerifiedUser() && isValidId(mediaId) && existing().ownerAdultUid == request.auth.uid;
+      allow list: if isVerifiedUser() && resource.data.ownerAdultUid == request.auth.uid;
       // Mandatory parent approval gate: new entries always start pending_approval and disabled.
       allow create: if isVerifiedUser()
         && isValidId(mediaId)
@@ -957,7 +1014,7 @@ service cloud.firestore {
       allow update: if isVerifiedUser()
         && isValidId(mediaId)
         && isValidCuratedMedia(incoming(), mediaId)
-        && (existing().ownerAdultUid == request.auth.uid || isAdmin())
+        && existing().ownerAdultUid == request.auth.uid
         && incoming().ownerAdultUid == existing().ownerAdultUid
         && incoming().familyId == existing().familyId
         && incoming().sourceType == existingCuratedMediaSourceType(existing())
@@ -996,20 +1053,18 @@ service cloud.firestore {
           'reviewedAtMs',
           'updatedAt'
         ]);
-      allow delete: if isVerifiedUser() && isValidId(mediaId) && (existing().ownerAdultUid == request.auth.uid || isAdmin());
+      allow delete: if isVerifiedUser() && isValidId(mediaId) && existing().ownerAdultUid == request.auth.uid;
     }
 
-    // ---- 10. Supervised Media Comments (Authorized Circle Only) ----
+    // ---- 10. Supervised Media Comments (Authorized Circle Only; held/blocked isolated to owner) ----
     match /mediaComments/{commentId} {
       allow get: if isVerifiedUser() && isValidId(commentId) && (
-        isAdmin()
-        || existing().ownerAdultUid == request.auth.uid
+        existing().ownerAdultUid == request.auth.uid
         || (request.auth.uid in existing().allowedAdultUids && existing().status == 'published')
       );
       allow list: if isVerifiedUser() && (
-        isAdmin()
-        || resource.data.ownerAdultUid == request.auth.uid
-        || request.auth.uid in resource.data.allowedAdultUids
+        resource.data.ownerAdultUid == request.auth.uid
+        || (request.auth.uid in resource.data.allowedAdultUids && resource.data.status == 'published')
       );
       allow create: if isVerifiedUser()
         && isValidId(commentId)
@@ -1021,7 +1076,7 @@ service cloud.firestore {
       allow update: if isVerifiedUser()
         && isValidId(commentId)
         && isValidMediaComment(incoming(), commentId)
-        && (existing().ownerAdultUid == request.auth.uid || isAdmin())
+        && existing().ownerAdultUid == request.auth.uid
         && incoming().ownerAdultUid == existing().ownerAdultUid
         && incoming().familyId == existing().familyId
         && incoming().mediaId == existing().mediaId
@@ -1029,13 +1084,13 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['text', 'status', 'moderationReason', 'moderationFlags', 'edited', 'updatedAt']);
-      allow delete: if isVerifiedUser() && isValidId(commentId) && (existing().ownerAdultUid == request.auth.uid || isAdmin());
+      allow delete: if isVerifiedUser() && isValidId(commentId) && existing().ownerAdultUid == request.auth.uid;
     }
 
     // ---- 11. Private Adult Supervision Notifications ----
     match /adultNotifications/{notificationId} {
-      allow get: if isVerifiedUser() && isValidId(notificationId) && (existing().ownerAdultUid == request.auth.uid || isAdmin());
-      allow list: if isVerifiedUser() && (resource.data.ownerAdultUid == request.auth.uid || isAdmin());
+      allow get: if isVerifiedUser() && isValidId(notificationId) && existing().ownerAdultUid == request.auth.uid;
+      allow list: if isVerifiedUser() && resource.data.ownerAdultUid == request.auth.uid;
       allow create: if isVerifiedUser()
         && isValidId(notificationId)
         && isValidAdultNotification(incoming(), notificationId)
@@ -1045,18 +1100,18 @@ service cloud.firestore {
       allow update: if isVerifiedUser()
         && isValidId(notificationId)
         && isValidAdultNotification(incoming(), notificationId)
-        && (existing().ownerAdultUid == request.auth.uid || isAdmin())
+        && existing().ownerAdultUid == request.auth.uid
         && incoming().ownerAdultUid == existing().ownerAdultUid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['read', 'updatedAt']);
-      allow delete: if isVerifiedUser() && isValidId(notificationId) && (existing().ownerAdultUid == request.auth.uid || isAdmin());
+      allow delete: if isVerifiedUser() && isValidId(notificationId) && existing().ownerAdultUid == request.auth.uid;
     }
 
-    // ---- 12. Adult Moderation Dictionary & Alert Preferences ----
+    // ---- 12. Adult Moderation Dictionary, Alert & Screen-Time Preferences ----
     match /moderationPolicies/{adultUid} {
-      allow get: if isVerifiedUser() && isValidId(adultUid) && (request.auth.uid == adultUid || isAdmin());
-      allow list: if isAdmin();
+      allow get: if isVerifiedUser() && isValidId(adultUid) && request.auth.uid == adultUid;
+      allow list: if false;
       allow create: if isVerifiedUser()
         && isValidId(adultUid)
         && isValidModerationPolicy(incoming(), adultUid)
@@ -1065,22 +1120,20 @@ service cloud.firestore {
       allow update: if isVerifiedUser()
         && isValidId(adultUid)
         && isValidModerationPolicy(incoming(), adultUid)
-        && (request.auth.uid == adultUid || isAdmin())
+        && request.auth.uid == adultUid
         && incoming().ownerAdultUid == existing().ownerAdultUid
         && incoming().updatedAt == request.time;
-      allow delete: if isVerifiedUser() && isValidId(adultUid) && (request.auth.uid == adultUid || isAdmin());
+      allow delete: if isVerifiedUser() && isValidId(adultUid) && request.auth.uid == adultUid;
     }
 
     // ---- 13. Friend-to-Friend Video Shares (Household-Specific Approval) ----
     match /sharedVideoShares/{shareId} {
       allow get: if isVerifiedUser() && isValidId(shareId) && (
-        isAdmin()
-        || existing().recipientAdultUid == request.auth.uid
+        existing().recipientAdultUid == request.auth.uid
         || existing().senderAdultUid == request.auth.uid
       );
       allow list: if isVerifiedUser() && (
-        isAdmin()
-        || resource.data.recipientAdultUid == request.auth.uid
+        resource.data.recipientAdultUid == request.auth.uid
         || resource.data.senderAdultUid == request.auth.uid
       );
       allow create: if isVerifiedUser()
@@ -1096,7 +1149,7 @@ service cloud.firestore {
       allow update: if isVerifiedUser()
         && isValidId(shareId)
         && isValidSharedVideoShare(incoming(), shareId)
-        && (existing().recipientAdultUid == request.auth.uid || isAdmin())
+        && existing().recipientAdultUid == request.auth.uid
         && incoming().senderAdultUid == existing().senderAdultUid
         && incoming().recipientAdultUid == existing().recipientAdultUid
         && incoming().friendRequestId == existing().friendRequestId
@@ -1111,14 +1164,13 @@ service cloud.firestore {
       allow delete: if isVerifiedUser() && isValidId(shareId) && (
         existing().recipientAdultUid == request.auth.uid
         || existing().senderAdultUid == request.auth.uid
-        || isAdmin()
       );
     }
 
     // ---- 14. Child-Facing Friendly Notifications (Strictly Household-Isolated) ----
     match /childNotifications/{notificationId} {
-      allow get: if isVerifiedUser() && isValidId(notificationId) && (existing().ownerAdultUid == request.auth.uid || isAdmin());
-      allow list: if isVerifiedUser() && (resource.data.ownerAdultUid == request.auth.uid || isAdmin());
+      allow get: if isVerifiedUser() && isValidId(notificationId) && existing().ownerAdultUid == request.auth.uid;
+      allow list: if isVerifiedUser() && resource.data.ownerAdultUid == request.auth.uid;
       allow create: if isVerifiedUser()
         && isValidId(notificationId)
         && isValidChildNotification(incoming(), notificationId)
@@ -1128,20 +1180,19 @@ service cloud.firestore {
       allow update: if isVerifiedUser()
         && isValidId(notificationId)
         && isValidChildNotification(incoming(), notificationId)
-        && (existing().ownerAdultUid == request.auth.uid || isAdmin())
+        && existing().ownerAdultUid == request.auth.uid
         && incoming().ownerAdultUid == existing().ownerAdultUid
         && incoming().createdAt == existing().createdAt
         && (!('storyId' in existing()) ? incoming().storyId == '' : incoming().storyId == existing().storyId)
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['read', 'storyId', 'updatedAt']);
-      allow delete: if isVerifiedUser() && isValidId(notificationId) && (existing().ownerAdultUid == request.auth.uid || isAdmin());
+      allow delete: if isVerifiedUser() && isValidId(notificationId) && existing().ownerAdultUid == request.auth.uid;
     }
 
     // ---- 15. Family-Approved 24h Friend Stories (Stage 1: Mandatory Creator Household Approval) ----
     match /stories/{storyId} {
       allow get: if isVerifiedUser() && isValidId(storyId) && (
-        isAdmin()
-        || isAuthorizedAdultForFamily(existing().familyId, existing().creatorAdultUid)
+        isAuthorizedAdultForFamily(existing().familyId, existing().creatorAdultUid)
         || (
           request.auth.uid in existing().stage1ApprovedRecipientUids
           && existing().creatorApprovalStatus == 'approved'
@@ -1149,8 +1200,7 @@ service cloud.firestore {
         )
       );
       allow list: if isVerifiedUser() && (
-        isAdmin()
-        || resource.data.creatorAdultUid == request.auth.uid
+        resource.data.creatorAdultUid == request.auth.uid
         || (
           request.auth.uid in resource.data.stage1ApprovedRecipientUids
           && resource.data.creatorApprovalStatus == 'approved'
@@ -1176,16 +1226,15 @@ service cloud.firestore {
       allow update: if isVerifiedUser()
         && isValidId(storyId)
         && isValidFriendStory(incoming(), storyId)
-        && (isAuthorizedAdultForFamily(existing().familyId, existing().creatorAdultUid) || isAdmin())
+        && isAuthorizedAdultForFamily(existing().familyId, existing().creatorAdultUid)
         && incoming().creatorAdultUid == existing().creatorAdultUid
         && incoming().familyId == existing().familyId
         && incoming().creatorChildId == existing().creatorChildId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          isAdmin()
           // Action 1: Edit & Resubmit — ALWAYS invalidates Stage 1 approval and clears approved recipients!
-          || (
+          (
             incoming().creatorApprovalStatus == 'pending_approval'
             && incoming().stage1ApprovedRecipientUids.size() == 0
             && incoming().version == existingVersion(existing()) + 1
@@ -1208,20 +1257,18 @@ service cloud.firestore {
           )
         );
       allow delete: if isVerifiedUser() && isValidId(storyId) && (
-        isAuthorizedAdultForFamily(existing().familyId, existing().creatorAdultUid) || isAdmin()
+        isAuthorizedAdultForFamily(existing().familyId, existing().creatorAdultUid)
       );
     }
 
     // ---- 16. Story Deliveries (Stage 2: Per-Household Independent Approval) ----
     match /storyDeliveries/{deliveryId} {
       allow get: if isVerifiedUser() && isValidDeliveryId(deliveryId) && (
-        isAdmin()
-        || existing().senderAdultUid == request.auth.uid
+        existing().senderAdultUid == request.auth.uid
         || existing().recipientAdultUid == request.auth.uid
       );
       allow list: if isVerifiedUser() && (
-        isAdmin()
-        || resource.data.senderAdultUid == request.auth.uid
+        resource.data.senderAdultUid == request.auth.uid
         || resource.data.recipientAdultUid == request.auth.uid
       );
       allow create: if isVerifiedUser()
@@ -1246,8 +1293,7 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          isAdmin()
-          || (
+          (
             existing().recipientAdultUid == request.auth.uid
             && incoming().creatorRevoked == existing().creatorRevoked
             && incoming().storyVersion == existing().storyVersion
@@ -1263,18 +1309,15 @@ service cloud.firestore {
       allow delete: if isVerifiedUser() && isValidDeliveryId(deliveryId) && (
         existing().senderAdultUid == request.auth.uid
         || existing().recipientAdultUid == request.auth.uid
-        || isAdmin()
       );
     }
 
     // ---- 17. Immutable Parental Approval History ----
     match /approvalHistory/{entryId} {
       allow get: if isVerifiedUser() && isValidId(entryId) && (
-        isAdmin() || isAuthorizedAdultForFamily(existing().familyId, existing().ownerAdultUid)
+        isAuthorizedAdultForFamily(existing().familyId, existing().ownerAdultUid)
       );
-      allow list: if isVerifiedUser() && (
-        isAdmin() || resource.data.ownerAdultUid == request.auth.uid
-      );
+      allow list: if isVerifiedUser() && resource.data.ownerAdultUid == request.auth.uid;
       allow create: if isVerifiedUser()
         && isValidId(entryId)
         && isValidApprovalHistoryEntry(incoming(), entryId)
@@ -1285,17 +1328,17 @@ service cloud.firestore {
           || (incoming().action in ['approved', 'rejected', 'changes_requested', 'revoked'] && incoming().reviewerAdultUid == request.auth.uid)
         );
       allow update: if false;
-      allow delete: if isAdmin();
+      allow delete: if isVerifiedUser() && isValidId(entryId) && (
+        isAuthorizedAdultForFamily(existing().familyId, existing().ownerAdultUid)
+      );
     }
 
     // ---- 18. Household-Scoped Blocked Accounts ----
     match /blockedAccounts/{blockId} {
       allow get: if isVerifiedUser() && isValidId(blockId) && (
-        isAdmin() || isAuthorizedAdultForFamily(existing().familyId, existing().ownerAdultUid)
+        isAuthorizedAdultForFamily(existing().familyId, existing().ownerAdultUid)
       );
-      allow list: if isVerifiedUser() && (
-        isAdmin() || resource.data.ownerAdultUid == request.auth.uid
-      );
+      allow list: if isVerifiedUser() && resource.data.ownerAdultUid == request.auth.uid;
       allow create: if isVerifiedUser()
         && isValidId(blockId)
         && isValidBlockedAccount(incoming(), blockId)
@@ -1303,7 +1346,7 @@ service cloud.firestore {
         && incoming().createdAt == request.time;
       allow update: if false;
       allow delete: if isVerifiedUser() && isValidId(blockId) && (
-        isAdmin() || isAuthorizedAdultForFamily(existing().familyId, existing().ownerAdultUid)
+        isAuthorizedAdultForFamily(existing().familyId, existing().ownerAdultUid)
       );
     }
 
@@ -1311,11 +1354,9 @@ service cloud.firestore {
     // Never readable by friends, other households, or unauthenticated users.
     match /accessibilityPreferences/{childId} {
       allow get: if isVerifiedUser() && isValidId(childId) && (
-        isAdmin() || isAuthorizedAdultForFamily(existing().familyId, existing().ownerAdultUid)
+        isAuthorizedAdultForFamily(existing().familyId, existing().ownerAdultUid)
       );
-      allow list: if isVerifiedUser() && (
-        isAdmin() || resource.data.ownerAdultUid == request.auth.uid
-      );
+      allow list: if isVerifiedUser() && resource.data.ownerAdultUid == request.auth.uid;
       allow create: if isVerifiedUser()
         && isValidId(childId)
         && isValidChildAccessibilityPrefs(incoming(), childId)
@@ -1324,13 +1365,13 @@ service cloud.firestore {
       allow update: if isVerifiedUser()
         && isValidId(childId)
         && isValidChildAccessibilityPrefs(incoming(), childId)
-        && (isAdmin() || isAuthorizedAdultForFamily(existing().familyId, existing().ownerAdultUid))
+        && isAuthorizedAdultForFamily(existing().familyId, existing().ownerAdultUid)
         && incoming().childId == existing().childId
         && incoming().ownerAdultUid == existing().ownerAdultUid
         && incoming().familyId == existing().familyId
         && incoming().updatedAt == request.time;
       allow delete: if isVerifiedUser() && isValidId(childId) && (
-        isAdmin() || isAuthorizedAdultForFamily(existing().familyId, existing().ownerAdultUid)
+        isAuthorizedAdultForFamily(existing().familyId, existing().ownerAdultUid)
       );
     }
   }
