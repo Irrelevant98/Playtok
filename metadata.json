@@ -1,0 +1,6 @@
+{
+  "name": "Kids Playground",
+  "description": "A safe, local-first cross-platform PWA for curious kids to watch, listen, play, create, explore approved websites, and share with approved family and friends.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

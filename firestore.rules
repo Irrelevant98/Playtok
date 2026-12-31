@@ -1,0 +1,1337 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Global Security Primitives ----
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'SamDavis798@gmail.com';
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidShortStr(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    function isValidNonEmptyStr(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function isBoundedStringList(arr, maxLen) {
+      return arr is list && arr.size() <= maxLen && (arr.size() == 0 || arr[0] is string);
+    }
+
+    function isValidHttpsUrl(url) {
+      return url is string && url.size() >= 10 && url.size() <= 300 && url.matches('^https://[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}(/.*)?$');
+    }
+
+    function isValidMediaHttpsUrl(url) {
+      return url is string && url.size() >= 10 && url.size() <= 500 && url.matches('^https://[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}(/.*)?$');
+    }
+
+    function isValidOptionalMediaHttpsUrl(url) {
+      return url is string && (url == '' || (url.size() >= 10 && url.size() <= 500 && url.matches('^https://[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}(/.*)?$')));
+    }
+
+    function isValidAllowedMediaEmbedUrl(url, embeddable) {
+      return (embeddable == false && url == '')
+        || (embeddable == true && url is string && url.size() <= 500 && (
+          url.matches('^https://www\\.youtube-nocookie\\.com/embed/[a-zA-Z0-9_-]{11}(\\?.*)?$')
+          || url.matches('^https://www\\.tiktok\\.com/embed/v2/[0-9]{6,25}(\\?.*)?$')
+          || url.matches('^https://player\\.vimeo\\.com/video/[0-9]{5,15}(\\?.*)?$')
+          || url.matches('^https://www\\.dailymotion\\.com/embed/video/[a-zA-Z0-9]{5,12}(\\?.*)?$')
+        ));
+    }
+
+    // ---- Entity Validation Blueprints ----
+    function isValidAdultProfile(data, adultUid) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'familyId', 'defaultExpirationDays', 'requireContentApproval', 'allowExternalLinks', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'familyId', 'defaultExpirationDays', 'requireContentApproval', 'allowExternalLinks', 'createdAt', 'updatedAt'])
+        && data.uid == adultUid
+        && data.uid == request.auth.uid
+        && isValidNonEmptyStr(data.displayName, 80)
+        && isValidNonEmptyStr(data.email, 160)
+        && isValidId(data.familyId)
+        && data.defaultExpirationDays is number && data.defaultExpirationDays >= 1 && data.defaultExpirationDays <= 14
+        && data.requireContentApproval is bool
+        && data.allowExternalLinks is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFamily(data, familyId) {
+      return data.keys().hasAll(['familyId', 'ownerUid', 'name', 'memberAdultUids', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['familyId', 'ownerUid', 'name', 'memberAdultUids', 'createdAt', 'updatedAt'])
+        && data.familyId == familyId
+        && isValidId(data.ownerUid)
+        && isValidNonEmptyStr(data.name, 80)
+        && isBoundedStringList(data.memberAdultUids, 10)
+        && data.memberAdultUids.size() >= 1
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChildProfile(data, childId) {
+      return data.keys().hasAll(['childId', 'familyId', 'ownerAdultUid', 'displayName', 'avatarColor', 'avatarInitial', 'ageGroup', 'sharingEnabled', 'commentsEnabled', 'externalLinksEnabled', 'defaultExpirationDays', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['childId', 'familyId', 'ownerAdultUid', 'displayName', 'avatarColor', 'avatarInitial', 'ageGroup', 'sharingEnabled', 'commentsEnabled', 'externalLinksEnabled', 'defaultExpirationDays', 'createdAt', 'updatedAt'])
+        && data.childId == childId
+        && isValidId(data.familyId)
+        && isValidId(data.ownerAdultUid)
+        && isValidNonEmptyStr(data.displayName, 40)
+        && isValidNonEmptyStr(data.avatarColor, 20)
+        && isValidNonEmptyStr(data.avatarInitial, 2)
+        && data.ageGroup in ['6-8', '9-11', '12+']
+        && data.sharingEnabled is bool
+        && data.commentsEnabled is bool
+        && data.externalLinksEnabled is bool
+        && data.defaultExpirationDays is number && data.defaultExpirationDays >= 1 && data.defaultExpirationDays <= 14
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isAuthorizedAdultForFamily(familyId, ownerUid) {
+      let famPath = /databases/$(database)/documents/families/$(familyId);
+      return request.auth.uid == ownerUid
+        || (exists(famPath) && request.auth.uid in get(famPath).data.memberAdultUids);
+    }
+
+    function existingVersion(data) {
+      return 'version' in data && data.version is number && data.version >= 1 ? data.version : 1;
+    }
+
+    function isValidReviewReasonCategory(cat) {
+      return cat is string && cat in ['', 'privacy', 'personal_info', 'safety', 'inappropriate_content', 'other'];
+    }
+
+    function hasLegacyApprovalMetadataBackfill(inc, ex) {
+      return (!('version' in ex) ? inc.version == 1 : inc.version == ex.version)
+        && (!('reviewerNote' in ex) ? inc.reviewerNote == '' : inc.reviewerNote == ex.reviewerNote)
+        && (!('reviewReasonCategory' in ex) ? inc.reviewReasonCategory == '' : inc.reviewReasonCategory == ex.reviewReasonCategory)
+        && (!('reviewedByAdultUid' in ex) ? inc.reviewedByAdultUid == '' : inc.reviewedByAdultUid == ex.reviewedByAdultUid)
+        && (!('reviewedByAdultName' in ex) ? inc.reviewedByAdultName == '' : inc.reviewedByAdultName == ex.reviewedByAdultName)
+        && (!('reviewedAtMs' in ex) ? inc.reviewedAtMs == 0 : inc.reviewedAtMs == ex.reviewedAtMs);
+    }
+
+    function isValidSharedPost(data, postId) {
+      return data.keys().hasAll(['postId', 'familyId', 'ownerAdultUid', 'authorChildId', 'authorName', 'authorAvatarColor', 'title', 'caption', 'mediaType', 'copyKind', 'approvalStatus', 'expiresAtMs', 'isKeepsake', 'accentTheme', 'likesCount', 'commentsCount', 'allowedAdultUids', 'reviewerNote', 'reviewReasonCategory', 'reviewedByAdultUid', 'reviewedByAdultName', 'reviewedAtMs', 'version', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['postId', 'familyId', 'ownerAdultUid', 'authorChildId', 'authorName', 'authorAvatarColor', 'title', 'caption', 'mediaType', 'copyKind', 'approvalStatus', 'expiresAtMs', 'isKeepsake', 'accentTheme', 'likesCount', 'commentsCount', 'allowedAdultUids', 'reviewerNote', 'reviewReasonCategory', 'reviewedByAdultUid', 'reviewedByAdultName', 'reviewedAtMs', 'version', 'createdAt', 'updatedAt'])
+        && data.postId == postId
+        && isValidId(data.familyId)
+        && isValidId(data.ownerAdultUid)
+        && isValidId(data.authorChildId)
+        && isValidNonEmptyStr(data.authorName, 40)
+        && isValidNonEmptyStr(data.authorAvatarColor, 20)
+        && isValidNonEmptyStr(data.title, 120)
+        && isValidShortStr(data.caption, 500)
+        && data.mediaType in ['video', 'audio', 'drawing', 'story']
+        && data.copyKind in ['temporary_shared', 'keepsake']
+        && data.approvalStatus in ['pending_approval', 'approved', 'rejected', 'changes_requested', 'pending', 'hidden']
+        && data.expiresAtMs is number
+        && data.isKeepsake is bool
+        && isValidNonEmptyStr(data.accentTheme, 24)
+        && data.likesCount is number && data.likesCount >= 0
+        && data.commentsCount is number && data.commentsCount >= 0
+        && isBoundedStringList(data.allowedAdultUids, 20)
+        && data.allowedAdultUids.size() >= 1
+        && isValidShortStr(data.reviewerNote, 400)
+        && isValidReviewReasonCategory(data.reviewReasonCategory)
+        && isValidShortStr(data.reviewedByAdultUid, 128)
+        && isValidShortStr(data.reviewedByAdultName, 80)
+        && data.reviewedAtMs is number && data.reviewedAtMs >= 0
+        && data.version is number && data.version >= 1
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPostComment(data, postId, commentId) {
+      return data.keys().hasAll(['commentId', 'postId', 'authorAdultUid', 'authorName', 'authorKind', 'text', 'replyToId', 'createdAt'])
+        && data.keys().hasOnly(['commentId', 'postId', 'authorAdultUid', 'authorName', 'authorKind', 'text', 'replyToId', 'createdAt'])
+        && data.commentId == commentId
+        && data.postId == postId
+        && isValidId(data.authorAdultUid)
+        && isValidNonEmptyStr(data.authorName, 40)
+        && data.authorKind in ['child', 'adult']
+        && isValidNonEmptyStr(data.text, 300)
+        && isValidShortStr(data.replyToId, 128)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPostLike(data, postId, likeId) {
+      return data.keys().hasAll(['likeId', 'postId', 'actorUid', 'actorName', 'createdAt'])
+        && data.keys().hasOnly(['likeId', 'postId', 'actorUid', 'actorName', 'createdAt'])
+        && data.likeId == likeId
+        && data.postId == postId
+        && isValidId(data.actorUid)
+        && isValidNonEmptyStr(data.actorName, 40)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidApprovedSite(data, siteId) {
+      return data.keys().hasAll(['siteId', 'familyId', 'ownerAdultUid', 'title', 'url', 'domain', 'category', 'description', 'embeddable', 'safeForAges', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['siteId', 'familyId', 'ownerAdultUid', 'title', 'url', 'domain', 'category', 'description', 'embeddable', 'safeForAges', 'createdAt', 'updatedAt'])
+        && data.siteId == siteId
+        && isValidId(data.familyId)
+        && isValidId(data.ownerAdultUid)
+        && isValidNonEmptyStr(data.title, 80)
+        && isValidHttpsUrl(data.url)
+        && isValidNonEmptyStr(data.domain, 120)
+        && data.category in ['Science & Nature', 'Coding & Logic', 'Art & Creativity', 'Games & Puzzles', 'Reading & Stories', 'Space & Discovery']
+        && isValidNonEmptyStr(data.description, 240)
+        && data.embeddable is bool
+        && isValidNonEmptyStr(data.safeForAges, 20)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidQrInvitation(data, inviteId) {
+      return data.keys().hasAll(['inviteId', 'inviteType', 'shortCode', 'createdByAdultUid', 'familyId', 'label', 'used', 'usedByAdultUid', 'expiresAtMs', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['inviteId', 'inviteType', 'shortCode', 'createdByAdultUid', 'familyId', 'label', 'used', 'usedByAdultUid', 'expiresAtMs', 'createdAt', 'updatedAt'])
+        && data.inviteId == inviteId
+        && data.inviteType in ['adult_to_child', 'child_to_child', 'adult_to_adult']
+        && isValidNonEmptyStr(data.shortCode, 16)
+        && isValidId(data.createdByAdultUid)
+        && isValidId(data.familyId)
+        && isValidNonEmptyStr(data.label, 60)
+        && data.used is bool
+        && isValidShortStr(data.usedByAdultUid, 128)
+        && data.expiresAtMs is number
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChildAccessibilityPrefs(data, childId) {
+      return data.keys().hasAll(['childId', 'familyId', 'ownerAdultUid', 'readingLevel', 'customLanguageLevel', 'ttsEnabled', 'ttsSpeed', 'wordHighlight', 'dyslexiaFont', 'fontSize', 'lineSpacing', 'letterSpacing', 'highContrast', 'reducedMotion', 'clearIconLabels', 'pictureSupportedNav', 'voiceDictationEnabled', 'updatedAt'])
+        && data.keys().hasOnly(['childId', 'familyId', 'ownerAdultUid', 'readingLevel', 'customLanguageLevel', 'ttsEnabled', 'ttsSpeed', 'wordHighlight', 'dyslexiaFont', 'fontSize', 'lineSpacing', 'letterSpacing', 'highContrast', 'reducedMotion', 'clearIconLabels', 'pictureSupportedNav', 'voiceDictationEnabled', 'updatedAt'])
+        && data.childId == childId
+        && isValidId(data.familyId)
+        && isValidId(data.ownerAdultUid)
+        && data.readingLevel in ['early', 'developing', 'confident', 'custom']
+        && data.customLanguageLevel in ['early', 'developing', 'confident']
+        && data.ttsEnabled is bool
+        && data.ttsSpeed is number
+        && data.ttsSpeed >= 0.5
+        && data.ttsSpeed <= 2
+        && data.wordHighlight is bool
+        && data.dyslexiaFont in ['standard', 'lexend', 'atkinson']
+        && data.fontSize in ['standard', 'large', 'xlarge']
+        && data.lineSpacing in ['normal', 'relaxed', 'spacious']
+        && data.letterSpacing in ['normal', 'relaxed', 'spacious']
+        && data.highContrast is bool
+        && data.reducedMotion is bool
+        && data.clearIconLabels is bool
+        && data.pictureSupportedNav is bool
+        && data.voiceDictationEnabled is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function existingChildConsent(data) {
+      return 'recipientChildConsent' in data && data.recipientChildConsent is string
+        ? data.recipientChildConsent
+        : (data.childDeclined == true ? 'declined' : (data.status == 'approved' ? 'accepted' : 'pending'));
+    }
+
+    function isValidFriendRequest(data, requestId) {
+      return data.keys().hasAll(['requestId', 'inviteId', 'requesterAdultUid', 'requesterChildName', 'recipientAdultUid', 'recipientChildName', 'requesterAdultApproved', 'recipientAdultApproved', 'adultAuthorizationStatus', 'recipientChildConsent', 'childDeclined', 'requesterChildWithdrawn', 'endedBy', 'blocked', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['requestId', 'inviteId', 'requesterAdultUid', 'requesterChildName', 'recipientAdultUid', 'recipientChildName', 'requesterAdultApproved', 'recipientAdultApproved', 'adultAuthorizationStatus', 'recipientChildConsent', 'childDeclined', 'requesterChildWithdrawn', 'endedBy', 'blocked', 'status', 'createdAt', 'updatedAt'])
+        && data.requestId == requestId
+        && isValidId(data.inviteId)
+        && isValidId(data.requesterAdultUid)
+        && isValidNonEmptyStr(data.requesterChildName, 40)
+        && isValidId(data.recipientAdultUid)
+        && isValidNonEmptyStr(data.recipientChildName, 40)
+        && data.requesterAdultApproved is bool
+        && data.recipientAdultApproved is bool
+        && data.adultAuthorizationStatus in ['pending', 'approved', 'rejected']
+        && data.recipientChildConsent in ['pending', 'accepted', 'declined']
+        && data.childDeclined is bool
+        && data.requesterChildWithdrawn is bool
+        && data.endedBy in ['', 'child_requester', 'child_recipient', 'adult']
+        && data.blocked is bool
+        && data.status in ['pending', 'approved', 'declined', 'revoked', 'withdrawn', 'blocked']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBlockedAccount(data, blockId) {
+      return data.keys().hasAll(['blockId', 'familyId', 'ownerAdultUid', 'blockedAdultUid', 'blockedLabel', 'createdAt'])
+        && data.keys().hasOnly(['blockId', 'familyId', 'ownerAdultUid', 'blockedAdultUid', 'blockedLabel', 'createdAt'])
+        && data.blockId == blockId
+        && isValidId(data.familyId)
+        && isValidId(data.ownerAdultUid)
+        && isValidId(data.blockedAdultUid)
+        && isValidNonEmptyStr(data.blockedLabel, 60)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAuditEvent(data, eventId) {
+      return data.keys().hasAll(['eventId', 'familyId', 'ownerAdultUid', 'category', 'summary', 'actorName', 'createdAt'])
+        && data.keys().hasOnly(['eventId', 'familyId', 'ownerAdultUid', 'category', 'summary', 'actorName', 'createdAt'])
+        && data.eventId == eventId
+        && isValidId(data.familyId)
+        && isValidId(data.ownerAdultUid)
+        && data.category in ['sharing', 'friendship', 'website', 'moderation', 'policy', 'media']
+        && isValidNonEmptyStr(data.summary, 200)
+        && isValidNonEmptyStr(data.actorName, 40)
+        && data.createdAt is timestamp;
+    }
+
+    function existingCuratedMediaSourceType(data) {
+      return 'sourceType' in data && data.sourceType is string ? data.sourceType : 'external_url';
+    }
+
+    function isValidCuratedMedia(data, mediaId) {
+      return data.keys().hasAll(['mediaId', 'familyId', 'ownerAdultUid', 'sourceType', 'sourceUrl', 'platform', 'platformVideoId', 'embedUrl', 'title', 'description', 'authorName', 'thumbnailUrl', 'category', 'aspectRatio', 'mimeType', 'fileName', 'fileSizeBytes', 'durationSec', 'pinned', 'enabled', 'favorite', 'embeddable', 'embedNote', 'approvalStatus', 'reviewerNote', 'reviewedAtMs', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['mediaId', 'familyId', 'ownerAdultUid', 'sourceType', 'sourceUrl', 'platform', 'platformVideoId', 'embedUrl', 'title', 'description', 'authorName', 'thumbnailUrl', 'category', 'aspectRatio', 'mimeType', 'fileName', 'fileSizeBytes', 'durationSec', 'pinned', 'enabled', 'favorite', 'embeddable', 'embedNote', 'approvalStatus', 'reviewerNote', 'reviewedAtMs', 'createdAt', 'updatedAt'])
+        && data.mediaId == mediaId
+        && isValidId(data.familyId)
+        && isValidId(data.ownerAdultUid)
+        && data.sourceType in ['external_url', 'direct_upload']
+        && data.embeddable is bool
+        && (
+          (
+            data.sourceType == 'external_url'
+            && isValidMediaHttpsUrl(data.sourceUrl)
+            && data.platform in ['youtube', 'tiktok', 'vimeo', 'dailymotion', 'external_link']
+            && isValidAllowedMediaEmbedUrl(data.embedUrl, data.embeddable)
+            && (data.embeddable == true || (data.approvalStatus != 'approved' && data.enabled == false))
+          )
+          || (
+            data.sourceType == 'direct_upload'
+            && isValidOptionalMediaHttpsUrl(data.sourceUrl)
+            && data.platform == 'local_upload'
+            && data.embeddable == false
+            && data.embedUrl == ''
+            && data.mimeType in ['video/mp4', 'video/webm']
+            && data.fileSizeBytes > 0
+          )
+        )
+        && isValidShortStr(data.platformVideoId, 64)
+        && isValidNonEmptyStr(data.title, 140)
+        && isValidShortStr(data.description, 500)
+        && isValidNonEmptyStr(data.authorName, 80)
+        && isValidOptionalMediaHttpsUrl(data.thumbnailUrl)
+        && data.category in ['Learning', 'Science', 'Music', 'Stories', 'Art & Crafts', 'Funny & Light', 'Movement', 'Tech & Coding']
+        && data.aspectRatio in ['16:9', '9:16']
+        && isValidShortStr(data.mimeType, 40)
+        && isValidShortStr(data.fileName, 160)
+        && data.fileSizeBytes is number && data.fileSizeBytes >= 0 && data.fileSizeBytes <= 104857600
+        && data.durationSec is number && data.durationSec >= 0 && data.durationSec <= 7200
+        && data.pinned is bool
+        && data.enabled is bool
+        && data.favorite is bool
+        && isValidShortStr(data.embedNote, 320)
+        && data.approvalStatus in ['pending_approval', 'approved', 'rejected']
+        && (data.approvalStatus == 'approved' || data.enabled == false)
+        && isValidShortStr(data.reviewerNote, 400)
+        && data.reviewedAtMs is number && data.reviewedAtMs >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMediaComment(data, commentId) {
+      return data.keys().hasAll(['commentId', 'mediaId', 'mediaTitle', 'familyId', 'ownerAdultUid', 'allowedAdultUids', 'authorChildId', 'authorNickname', 'authorAvatarColor', 'authorKind', 'text', 'replyToId', 'status', 'moderationReason', 'moderationFlags', 'edited', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['commentId', 'mediaId', 'mediaTitle', 'familyId', 'ownerAdultUid', 'allowedAdultUids', 'authorChildId', 'authorNickname', 'authorAvatarColor', 'authorKind', 'text', 'replyToId', 'status', 'moderationReason', 'moderationFlags', 'edited', 'createdAt', 'updatedAt'])
+        && data.commentId == commentId
+        && isValidId(data.mediaId)
+        && isValidNonEmptyStr(data.mediaTitle, 140)
+        && isValidId(data.familyId)
+        && isValidId(data.ownerAdultUid)
+        && isBoundedStringList(data.allowedAdultUids, 20)
+        && data.allowedAdultUids.size() >= 1
+        && isValidId(data.authorChildId)
+        && isValidNonEmptyStr(data.authorNickname, 40)
+        && isValidNonEmptyStr(data.authorAvatarColor, 20)
+        && data.authorKind in ['child', 'adult']
+        && isValidNonEmptyStr(data.text, 500)
+        && isValidShortStr(data.replyToId, 128)
+        && data.status in ['published', 'held', 'blocked']
+        && isValidShortStr(data.moderationReason, 240)
+        && data.moderationFlags is list && data.moderationFlags.size() <= 10
+        && data.edited is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdultNotification(data, notificationId) {
+      return data.keys().hasAll(['notificationId', 'ownerAdultUid', 'familyId', 'type', 'childId', 'childNickname', 'mediaId', 'mediaTitle', 'commentId', 'commentText', 'moderationReason', 'read', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['notificationId', 'ownerAdultUid', 'familyId', 'type', 'childId', 'childNickname', 'mediaId', 'mediaTitle', 'commentId', 'commentText', 'moderationReason', 'read', 'createdAt', 'updatedAt'])
+        && data.notificationId == notificationId
+        && isValidId(data.ownerAdultUid)
+        && isValidId(data.familyId)
+        && data.type in ['comment_published', 'comment_edited', 'comment_held', 'comment_blocked', 'friend_request', 'video_share_request', 'story_creator_approval', 'story_share_request', 'content_pending_approval']
+        && isValidShortStr(data.childId, 128)
+        && isValidNonEmptyStr(data.childNickname, 40)
+        && isValidShortStr(data.mediaId, 128)
+        && isValidShortStr(data.mediaTitle, 140)
+        && isValidShortStr(data.commentId, 128)
+        && isValidShortStr(data.commentText, 500)
+        && isValidShortStr(data.moderationReason, 240)
+        && data.read is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidModerationPolicy(data, adultUid) {
+      return data.keys().hasAll(['ownerAdultUid', 'customRestrictedWords', 'blockInsults', 'blockThreats', 'blockPersonalInfo', 'useCustomDictionary', 'autoAction', 'maxCommentLength', 'browserPushEnabled', 'notifyOnNormalComments', 'notifyOnEdits', 'notifyOnModerationAlerts', 'dailyTimeLimitMinutes', 'quietHoursEnabled', 'quietHoursStart', 'quietHoursEnd', 'updatedAt'])
+        && data.keys().hasOnly(['ownerAdultUid', 'customRestrictedWords', 'blockInsults', 'blockThreats', 'blockPersonalInfo', 'useCustomDictionary', 'autoAction', 'maxCommentLength', 'browserPushEnabled', 'notifyOnNormalComments', 'notifyOnEdits', 'notifyOnModerationAlerts', 'dailyTimeLimitMinutes', 'quietHoursEnabled', 'quietHoursStart', 'quietHoursEnd', 'updatedAt'])
+        && data.ownerAdultUid == adultUid
+        && isBoundedStringList(data.customRestrictedWords, 200)
+        && data.blockInsults is bool
+        && data.blockThreats is bool
+        && data.blockPersonalInfo is bool
+        && data.useCustomDictionary is bool
+        && data.autoAction in ['hold', 'block']
+        && data.maxCommentLength is number && data.maxCommentLength >= 40 && data.maxCommentLength <= 500
+        && data.browserPushEnabled is bool
+        && data.notifyOnNormalComments is bool
+        && data.notifyOnEdits is bool
+        && data.notifyOnModerationAlerts is bool
+        && data.dailyTimeLimitMinutes is number && data.dailyTimeLimitMinutes >= 0 && data.dailyTimeLimitMinutes <= 480
+        && data.quietHoursEnabled is bool
+        && data.quietHoursStart is string && data.quietHoursStart.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$')
+        && data.quietHoursEnd is string && data.quietHoursEnd.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$')
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSharedVideoShare(data, shareId) {
+      return data.keys().hasAll(['shareId', 'friendRequestId', 'senderAdultUid', 'senderFamilyId', 'senderChildId', 'senderChildNickname', 'senderAvatarColor', 'recipientAdultUid', 'recipientFamilyId', 'recipientChildName', 'videoKey', 'sourceMediaId', 'sourceUrl', 'platform', 'platformVideoId', 'embedUrl', 'title', 'authorName', 'thumbnailUrl', 'category', 'aspectRatio', 'status', 'approvedMediaId', 'alreadyApprovedInHousehold', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['shareId', 'friendRequestId', 'senderAdultUid', 'senderFamilyId', 'senderChildId', 'senderChildNickname', 'senderAvatarColor', 'recipientAdultUid', 'recipientFamilyId', 'recipientChildName', 'videoKey', 'sourceMediaId', 'sourceUrl', 'platform', 'platformVideoId', 'embedUrl', 'title', 'authorName', 'thumbnailUrl', 'category', 'aspectRatio', 'status', 'approvedMediaId', 'alreadyApprovedInHousehold', 'createdAt', 'updatedAt'])
+        && data.shareId == shareId
+        && isValidId(data.friendRequestId)
+        && isValidId(data.senderAdultUid)
+        && isValidId(data.senderFamilyId)
+        && isValidId(data.senderChildId)
+        && isValidNonEmptyStr(data.senderChildNickname, 40)
+        && isValidNonEmptyStr(data.senderAvatarColor, 20)
+        && isValidId(data.recipientAdultUid)
+        && isValidShortStr(data.recipientFamilyId, 128)
+        && isValidNonEmptyStr(data.recipientChildName, 40)
+        && isValidNonEmptyStr(data.videoKey, 160)
+        && isValidShortStr(data.sourceMediaId, 128)
+        && isValidMediaHttpsUrl(data.sourceUrl)
+        && data.platform in ['youtube', 'tiktok', 'vimeo', 'dailymotion']
+        && isValidShortStr(data.platformVideoId, 64)
+        && isValidAllowedMediaEmbedUrl(data.embedUrl, true)
+        && isValidNonEmptyStr(data.title, 140)
+        && isValidNonEmptyStr(data.authorName, 80)
+        && isValidOptionalMediaHttpsUrl(data.thumbnailUrl)
+        && data.category in ['Learning', 'Science', 'Music', 'Stories', 'Art & Crafts', 'Funny & Light', 'Movement', 'Tech & Coding']
+        && data.aspectRatio in ['16:9', '9:16']
+        && data.status in ['pending', 'approved', 'declined', 'revoked']
+        && isValidShortStr(data.approvedMediaId, 128)
+        && data.alreadyApprovedInHousehold is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isApprovedFriendPair(friendRequestId, uidA, uidB) {
+      let frPath = /databases/$(database)/documents/friendRequests/$(friendRequestId);
+      return exists(frPath)
+        && get(frPath).data.status == 'approved'
+        && (
+          (get(frPath).data.requesterAdultUid == uidA && get(frPath).data.recipientAdultUid == uidB)
+          || (get(frPath).data.requesterAdultUid == uidB && get(frPath).data.recipientAdultUid == uidA)
+        );
+    }
+
+    function isValidChildNotification(data, notificationId) {
+      return data.keys().hasAll(['notificationId', 'ownerAdultUid', 'familyId', 'recipientChildId', 'type', 'actorNickname', 'actorAvatarColor', 'title', 'message', 'mediaId', 'postId', 'shareId', 'storyId', 'dedupeKey', 'read', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['notificationId', 'ownerAdultUid', 'familyId', 'recipientChildId', 'type', 'actorNickname', 'actorAvatarColor', 'title', 'message', 'mediaId', 'postId', 'shareId', 'storyId', 'dedupeKey', 'read', 'createdAt', 'updatedAt'])
+        && data.notificationId == notificationId
+        && isValidId(data.ownerAdultUid)
+        && isValidId(data.familyId)
+        && isValidShortStr(data.recipientChildId, 128)
+        && data.type in ['video_shared', 'story_shared', 'video_liked', 'video_commented']
+        && isValidNonEmptyStr(data.actorNickname, 40)
+        && isValidNonEmptyStr(data.actorAvatarColor, 20)
+        && isValidNonEmptyStr(data.title, 140)
+        && isValidNonEmptyStr(data.message, 220)
+        && isValidShortStr(data.mediaId, 128)
+        && isValidShortStr(data.postId, 128)
+        && isValidShortStr(data.shareId, 128)
+        && isValidShortStr(data.storyId, 128)
+        && isValidNonEmptyStr(data.dedupeKey, 180)
+        && data.read is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDeliveryId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 160 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidFriendStory(data, storyId) {
+      return data.keys().hasAll(['storyId', 'familyId', 'creatorAdultUid', 'creatorChildId', 'creatorChildNickname', 'creatorAvatarColor', 'format', 'title', 'textContent', 'bgColor', 'textColor', 'mediaDataUrl', 'localMediaCreationId', 'mediaMimeType', 'durationSec', 'targetFriendRequestIds', 'targetRecipientAdultUids', 'stage1ApprovedRecipientUids', 'creatorApprovalStatus', 'keepPrivateCopy', 'version', 'expiresAtMs', 'reviewerNote', 'reviewReasonCategory', 'reviewedByAdultUid', 'reviewedByAdultName', 'reviewedAtMs', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['storyId', 'familyId', 'creatorAdultUid', 'creatorChildId', 'creatorChildNickname', 'creatorAvatarColor', 'format', 'title', 'textContent', 'bgColor', 'textColor', 'mediaDataUrl', 'localMediaCreationId', 'mediaMimeType', 'durationSec', 'targetFriendRequestIds', 'targetRecipientAdultUids', 'stage1ApprovedRecipientUids', 'creatorApprovalStatus', 'keepPrivateCopy', 'version', 'expiresAtMs', 'reviewerNote', 'reviewReasonCategory', 'reviewedByAdultUid', 'reviewedByAdultName', 'reviewedAtMs', 'createdAt', 'updatedAt'])
+        && data.storyId == storyId
+        && isValidId(data.familyId)
+        && isValidId(data.creatorAdultUid)
+        && isValidId(data.creatorChildId)
+        && isValidNonEmptyStr(data.creatorChildNickname, 40)
+        && isValidNonEmptyStr(data.creatorAvatarColor, 20)
+        && data.format in ['text', 'drawing', 'video', 'audio']
+        && isValidNonEmptyStr(data.title, 120)
+        && isValidShortStr(data.textContent, 600)
+        && isValidShortStr(data.bgColor, 24)
+        && isValidShortStr(data.textColor, 24)
+        && data.mediaDataUrl is string && data.mediaDataUrl.size() <= 500000
+        && isValidShortStr(data.localMediaCreationId, 128)
+        && isValidShortStr(data.mediaMimeType, 80)
+        && data.durationSec is number && data.durationSec >= 0 && data.durationSec <= 600
+        && data.targetFriendRequestIds is list && data.targetFriendRequestIds.size() <= 20
+        && data.targetRecipientAdultUids is list && data.targetRecipientAdultUids.size() <= 20
+        && data.stage1ApprovedRecipientUids is list && data.stage1ApprovedRecipientUids.size() <= 20
+        && data.creatorApprovalStatus in ['pending_approval', 'approved', 'rejected', 'changes_requested', 'revoked', 'pending', 'declined']
+        && data.keepPrivateCopy is bool
+        && data.version is number && data.version >= 1
+        && data.expiresAtMs is number
+        && isValidShortStr(data.reviewerNote, 400)
+        && isValidReviewReasonCategory(data.reviewReasonCategory)
+        && isValidShortStr(data.reviewedByAdultUid, 128)
+        && isValidShortStr(data.reviewedByAdultName, 80)
+        && data.reviewedAtMs is number && data.reviewedAtMs >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStoryDelivery(data, deliveryId) {
+      return data.keys().hasAll(['deliveryId', 'storyId', 'storyVersion', 'friendRequestId', 'senderAdultUid', 'senderFamilyId', 'senderChildId', 'senderChildNickname', 'senderAvatarColor', 'recipientAdultUid', 'recipientFamilyId', 'recipientChildName', 'storyTitle', 'storyFormat', 'status', 'creatorRevoked', 'expiresAtMs', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['deliveryId', 'storyId', 'storyVersion', 'friendRequestId', 'senderAdultUid', 'senderFamilyId', 'senderChildId', 'senderChildNickname', 'senderAvatarColor', 'recipientAdultUid', 'recipientFamilyId', 'recipientChildName', 'storyTitle', 'storyFormat', 'status', 'creatorRevoked', 'expiresAtMs', 'createdAt', 'updatedAt'])
+        && data.deliveryId == deliveryId
+        && isValidId(data.storyId)
+        && data.storyVersion is number && data.storyVersion >= 1
+        && isValidId(data.friendRequestId)
+        && isValidId(data.senderAdultUid)
+        && isValidId(data.senderFamilyId)
+        && isValidId(data.senderChildId)
+        && isValidNonEmptyStr(data.senderChildNickname, 40)
+        && isValidNonEmptyStr(data.senderAvatarColor, 20)
+        && isValidId(data.recipientAdultUid)
+        && isValidShortStr(data.recipientFamilyId, 128)
+        && isValidNonEmptyStr(data.recipientChildName, 40)
+        && isValidNonEmptyStr(data.storyTitle, 120)
+        && data.storyFormat in ['text', 'drawing', 'video', 'audio']
+        && data.status in ['pending_approval', 'approved', 'rejected', 'changes_requested', 'revoked', 'pending', 'declined']
+        && data.creatorRevoked is bool
+        && data.expiresAtMs is number
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidApprovalHistoryEntry(data, entryId) {
+      return data.keys().hasAll(['entryId', 'familyId', 'ownerAdultUid', 'contentType', 'contentId', 'contentTitle', 'contentFormat', 'childId', 'childName', 'action', 'reviewerAdultUid', 'reviewerName', 'note', 'reasonCategory', 'version', 'createdAt'])
+        && data.keys().hasOnly(['entryId', 'familyId', 'ownerAdultUid', 'contentType', 'contentId', 'contentTitle', 'contentFormat', 'childId', 'childName', 'action', 'reviewerAdultUid', 'reviewerName', 'note', 'reasonCategory', 'version', 'createdAt'])
+        && data.entryId == entryId
+        && isValidId(data.familyId)
+        && isValidId(data.ownerAdultUid)
+        && data.contentType in ['post', 'story', 'video_share', 'story_delivery']
+        && isValidDeliveryId(data.contentId)
+        && isValidNonEmptyStr(data.contentTitle, 140)
+        && data.contentFormat in ['video', 'audio', 'drawing', 'story', 'text']
+        && isValidShortStr(data.childId, 128)
+        && isValidNonEmptyStr(data.childName, 40)
+        && data.action in ['submitted', 'resubmitted', 'approved', 'rejected', 'changes_requested', 'revoked', 'withdrawn']
+        && isValidShortStr(data.reviewerAdultUid, 128)
+        && isValidShortStr(data.reviewerName, 80)
+        && isValidShortStr(data.note, 400)
+        && isValidReviewReasonCategory(data.reasonCategory)
+        && data.version is number && data.version >= 1
+        && data.createdAt is timestamp;
+    }
+
+    // ---- 1. Adult Profiles (Strict PII Isolation) ----
+    match /adults/{adultUid} {
+      allow get: if isVerifiedUser() && isValidId(adultUid) && (request.auth.uid == adultUid || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerifiedUser()
+        && isValidId(adultUid)
+        && isValidAdultProfile(incoming(), adultUid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(adultUid)
+        && isValidAdultProfile(incoming(), adultUid)
+        && (request.auth.uid == adultUid || isAdmin())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'defaultExpirationDays', 'requireContentApproval', 'allowExternalLinks', 'updatedAt']);
+      allow delete: if isAdmin();
+    }
+
+    // ---- 2. Families ----
+    match /families/{familyId} {
+      allow get: if isVerifiedUser() && isValidId(familyId) && (request.auth.uid in existing().memberAdultUids || isAdmin());
+      allow list: if isVerifiedUser() && (request.auth.uid in resource.data.memberAdultUids || isAdmin());
+      allow create: if isVerifiedUser()
+        && isValidId(familyId)
+        && isValidFamily(incoming(), familyId)
+        && incoming().ownerUid == request.auth.uid
+        && request.auth.uid in incoming().memberAdultUids
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(familyId)
+        && isValidFamily(incoming(), familyId)
+        && (existing().ownerUid == request.auth.uid || isAdmin())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'memberAdultUids', 'updatedAt']);
+      allow delete: if isVerifiedUser() && isValidId(familyId) && (existing().ownerUid == request.auth.uid || isAdmin());
+    }
+
+    // ---- 3. Child Profiles ----
+    match /children/{childId} {
+      allow get: if isVerifiedUser() && isValidId(childId) && (existing().ownerAdultUid == request.auth.uid || isAdmin());
+      allow list: if isVerifiedUser() && (resource.data.ownerAdultUid == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser()
+        && isValidId(childId)
+        && isValidChildProfile(incoming(), childId)
+        && incoming().ownerAdultUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(childId)
+        && isValidChildProfile(incoming(), childId)
+        && (existing().ownerAdultUid == request.auth.uid || isAdmin())
+        && incoming().ownerAdultUid == existing().ownerAdultUid
+        && incoming().familyId == existing().familyId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'avatarColor', 'avatarInitial', 'ageGroup', 'sharingEnabled', 'commentsEnabled', 'externalLinksEnabled', 'defaultExpirationDays', 'updatedAt']);
+      allow delete: if isVerifiedUser() && isValidId(childId) && (existing().ownerAdultUid == request.auth.uid || isAdmin());
+    }
+
+    // ---- 4. Shared Posts (Mandatory Parental Approval + Fail-Closed Visibility + Edit Resets Approval) ----
+    match /sharedPosts/{postId} {
+      allow get: if isVerifiedUser() && isValidId(postId) && (
+        isAdmin()
+        || isAuthorizedAdultForFamily(existing().familyId, existing().ownerAdultUid)
+        || (
+          request.auth.uid in existing().allowedAdultUids
+          && existing().approvalStatus == 'approved'
+          && (existing().isKeepsake == true || existing().expiresAtMs > request.time.toMillis())
+        )
+      );
+      allow list: if isVerifiedUser() && (
+        isAdmin()
+        || resource.data.ownerAdultUid == request.auth.uid
+        || (
+          request.auth.uid in resource.data.allowedAdultUids
+          && resource.data.approvalStatus == 'approved'
+        )
+      );
+      // Fail-closed: EVERY newly created shared post MUST start as pending_approval with no reviewer set.
+      allow create: if isVerifiedUser()
+        && isValidId(postId)
+        && isValidSharedPost(incoming(), postId)
+        && incoming().ownerAdultUid == request.auth.uid
+        && request.auth.uid in incoming().allowedAdultUids
+        && incoming().approvalStatus == 'pending_approval'
+        && incoming().reviewedByAdultUid == ''
+        && incoming().reviewedByAdultName == ''
+        && incoming().reviewerNote == ''
+        && incoming().reviewReasonCategory == ''
+        && incoming().reviewedAtMs == 0
+        && incoming().version == 1
+        && incoming().likesCount == 0
+        && incoming().commentsCount == 0
+        && incoming().expiresAtMs > request.time.toMillis()
+        && incoming().expiresAtMs <= request.time.toMillis() + (14 * 24 * 60 * 60 * 1000)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(postId)
+        && isValidSharedPost(incoming(), postId)
+        && incoming().ownerAdultUid == existing().ownerAdultUid
+        && incoming().familyId == existing().familyId
+        && incoming().authorChildId == existing().authorChildId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          // Action 1: Edit & Resubmit — ALWAYS invalidates prior approval and resets to pending_approval
+          || (
+            isAuthorizedAdultForFamily(existing().familyId, existing().ownerAdultUid)
+            && incoming().approvalStatus == 'pending_approval'
+            && incoming().version == existingVersion(existing()) + 1
+            && incoming().reviewedByAdultUid == ''
+            && incoming().reviewedByAdultName == ''
+            && incoming().reviewerNote == ''
+            && incoming().reviewReasonCategory == ''
+            && incoming().reviewedAtMs == 0
+            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'caption', 'approvalStatus', 'version', 'reviewedByAdultUid', 'reviewedByAdultName', 'reviewerNote', 'reviewReasonCategory', 'reviewedAtMs', 'updatedAt'])
+          )
+          // Action 2: Authorized Adult Review (Approve / Reject / Request Changes; approved docs never expose rejection feedback)
+          || (
+            isAuthorizedAdultForFamily(existing().familyId, existing().ownerAdultUid)
+            && incoming().approvalStatus in ['approved', 'rejected', 'changes_requested', 'pending_approval', 'hidden']
+            && incoming().reviewedByAdultUid == request.auth.uid
+            && incoming().reviewedAtMs > 0
+            && incoming().version == existingVersion(existing())
+            && (incoming().approvalStatus != 'approved' || (incoming().reviewerNote == '' && incoming().reviewReasonCategory == ''))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['approvalStatus', 'reviewerNote', 'reviewReasonCategory', 'reviewedByAdultUid', 'reviewedByAdultName', 'reviewedAtMs', 'version', 'updatedAt'])
+          )
+          // Action 3: Keepsake / Expiration / Audience management (cannot escalate approvalStatus)
+          || (
+            isAuthorizedAdultForFamily(existing().familyId, existing().ownerAdultUid)
+            && incoming().approvalStatus == existing().approvalStatus
+            && hasLegacyApprovalMetadataBackfill(incoming(), existing())
+            && incoming().diff(existing()).affectedKeys().hasOnly(['isKeepsake', 'copyKind', 'expiresAtMs', 'allowedAdultUids', 'version', 'reviewerNote', 'reviewReasonCategory', 'reviewedByAdultUid', 'reviewedByAdultName', 'reviewedAtMs', 'updatedAt'])
+          )
+          // Action 4: Social counts ONLY on already-approved posts
+          || (
+            existing().approvalStatus == 'approved'
+            && request.auth.uid in existing().allowedAdultUids
+            && incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'commentsCount', 'updatedAt'])
+            && (
+              (incoming().likesCount == existing().likesCount + 1 && incoming().commentsCount == existing().commentsCount)
+              || (incoming().likesCount == existing().likesCount - 1 && incoming().commentsCount == existing().commentsCount)
+              || (incoming().commentsCount == existing().commentsCount + 1 && incoming().likesCount == existing().likesCount)
+            )
+          )
+        );
+      allow delete: if isVerifiedUser() && isValidId(postId) && (
+        isAuthorizedAdultForFamily(existing().familyId, existing().ownerAdultUid) || isAdmin()
+      );
+
+      // Master Gate subcollection: Comments
+      match /comments/{commentId} {
+        allow get: if isVerifiedUser() && isValidId(postId) && isValidId(commentId) && (
+          isAdmin()
+          || get(/databases/$(database)/documents/sharedPosts/$(postId)).data.ownerAdultUid == request.auth.uid
+          || request.auth.uid in get(/databases/$(database)/documents/sharedPosts/$(postId)).data.allowedAdultUids
+        );
+        allow list: if isVerifiedUser() && (
+          isAdmin()
+          || get(/databases/$(database)/documents/sharedPosts/$(postId)).data.ownerAdultUid == request.auth.uid
+          || request.auth.uid in get(/databases/$(database)/documents/sharedPosts/$(postId)).data.allowedAdultUids
+        );
+        allow create: if isVerifiedUser()
+          && isValidId(postId)
+          && isValidId(commentId)
+          && isValidPostComment(incoming(), postId, commentId)
+          && incoming().authorAdultUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/sharedPosts/$(postId))
+          && (
+            get(/databases/$(database)/documents/sharedPosts/$(postId)).data.ownerAdultUid == request.auth.uid
+            || request.auth.uid in get(/databases/$(database)/documents/sharedPosts/$(postId)).data.allowedAdultUids
+          )
+          && getAfter(/databases/$(database)/documents/sharedPosts/$(postId)).data.commentsCount
+            == get(/databases/$(database)/documents/sharedPosts/$(postId)).data.commentsCount + 1;
+        allow delete: if isVerifiedUser() && isValidId(postId) && isValidId(commentId) && (
+          existing().authorAdultUid == request.auth.uid
+          || get(/databases/$(database)/documents/sharedPosts/$(postId)).data.ownerAdultUid == request.auth.uid
+          || isAdmin()
+        );
+      }
+
+      // Master Gate subcollection: Likes
+      match /likes/{likeId} {
+        allow get: if isVerifiedUser() && isValidId(postId) && isValidId(likeId) && (
+          isAdmin()
+          || request.auth.uid in get(/databases/$(database)/documents/sharedPosts/$(postId)).data.allowedAdultUids
+        );
+        allow list: if isVerifiedUser() && (
+          isAdmin()
+          || request.auth.uid in get(/databases/$(database)/documents/sharedPosts/$(postId)).data.allowedAdultUids
+        );
+        allow create: if isVerifiedUser()
+          && isValidId(postId)
+          && isValidId(likeId)
+          && isValidPostLike(incoming(), postId, likeId)
+          && incoming().actorUid == request.auth.uid
+          && likeId == request.auth.uid
+          && incoming().createdAt == request.time
+          && request.auth.uid in get(/databases/$(database)/documents/sharedPosts/$(postId)).data.allowedAdultUids;
+        allow delete: if isVerifiedUser() && isValidId(postId) && isValidId(likeId) && (
+          existing().actorUid == request.auth.uid || isAdmin()
+        );
+      }
+    }
+
+    // ---- 5. Adult-Managed Approved Explore Websites ----
+    match /approvedSites/{siteId} {
+      allow get: if isVerifiedUser() && isValidId(siteId) && (existing().ownerAdultUid == request.auth.uid || isAdmin());
+      allow list: if isVerifiedUser() && (resource.data.ownerAdultUid == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser()
+        && isValidId(siteId)
+        && isValidApprovedSite(incoming(), siteId)
+        && incoming().ownerAdultUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(siteId)
+        && isValidApprovedSite(incoming(), siteId)
+        && (existing().ownerAdultUid == request.auth.uid || isAdmin())
+        && incoming().ownerAdultUid == existing().ownerAdultUid
+        && incoming().familyId == existing().familyId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'url', 'domain', 'category', 'description', 'embeddable', 'safeForAges', 'updatedAt']);
+      allow delete: if isVerifiedUser() && isValidId(siteId) && (existing().ownerAdultUid == request.auth.uid || isAdmin());
+    }
+
+    // ---- 6. Single-Use Expiring QR Invitations (No PII / No Credentials) ----
+    match /qrInvitations/{inviteId} {
+      allow get: if isVerifiedUser() && isValidId(inviteId) && (
+        isAdmin()
+        || existing().createdByAdultUid == request.auth.uid
+        || (existing().used == false && existing().expiresAtMs > request.time.toMillis())
+      );
+      allow list: if isVerifiedUser() && (
+        isAdmin()
+        || resource.data.createdByAdultUid == request.auth.uid
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(inviteId)
+        && isValidQrInvitation(incoming(), inviteId)
+        && incoming().createdByAdultUid == request.auth.uid
+        && incoming().used == false
+        && incoming().usedByAdultUid == ''
+        && incoming().expiresAtMs > request.time.toMillis()
+        && incoming().expiresAtMs <= request.time.toMillis() + (48 * 60 * 60 * 1000)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(inviteId)
+        && isValidQrInvitation(incoming(), inviteId)
+        && existing().used == false
+        && existing().expiresAtMs > request.time.toMillis()
+        && incoming().createdByAdultUid == existing().createdByAdultUid
+        && incoming().inviteType == existing().inviteType
+        && incoming().shortCode == existing().shortCode
+        && incoming().familyId == existing().familyId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().used == true
+        && incoming().usedByAdultUid == request.auth.uid
+        && incoming().diff(existing()).affectedKeys().hasOnly(['used', 'usedByAdultUid', 'updatedAt']);
+      allow delete: if isVerifiedUser() && isValidId(inviteId) && (existing().createdByAdultUid == request.auth.uid || isAdmin());
+    }
+
+    // ---- 7. Dual-Consent Friend Requests (Adult Authorization + Independent Child Consent) ----
+    match /friendRequests/{requestId} {
+      allow get: if isVerifiedUser() && isValidId(requestId) && (
+        isAdmin()
+        || existing().requesterAdultUid == request.auth.uid
+        || existing().recipientAdultUid == request.auth.uid
+      );
+      allow list: if isVerifiedUser() && (
+        isAdmin()
+        || resource.data.requesterAdultUid == request.auth.uid
+        || resource.data.recipientAdultUid == request.auth.uid
+      );
+      // QR scan / create ALWAYS starts pending with NO approvals and NO child consent
+      allow create: if isVerifiedUser()
+        && isValidId(requestId)
+        && isValidFriendRequest(incoming(), requestId)
+        && incoming().requesterAdultUid == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().requesterAdultApproved == false
+        && incoming().recipientAdultApproved == false
+        && incoming().adultAuthorizationStatus == 'pending'
+        && incoming().recipientChildConsent == 'pending'
+        && incoming().childDeclined == false
+        && incoming().requesterChildWithdrawn == false
+        && incoming().endedBy == ''
+        && incoming().blocked == false
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/qrInvitations/$(incoming().inviteId));
+      allow update: if isVerifiedUser()
+        && isValidId(requestId)
+        && isValidFriendRequest(incoming(), requestId)
+        && incoming().requesterAdultUid == existing().requesterAdultUid
+        && incoming().recipientAdultUid == existing().recipientAdultUid
+        && incoming().inviteId == existing().inviteId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          // Never allow overriding a child's refusal or reactivating a closed/blocked request
+          || (
+            !(existing().status in ['declined', 'revoked', 'withdrawn', 'blocked'])
+            && !(existing().childDeclined == true && incoming().status in ['pending', 'approved'])
+            && !(existingChildConsent(existing()) == 'declined' && incoming().recipientChildConsent != 'declined')
+            && !(existing().childDeclined == true && incoming().childDeclined == false)
+            && (
+              incoming().status != 'approved'
+              || (
+                incoming().requesterAdultApproved == true
+                && incoming().recipientAdultApproved == true
+                && incoming().adultAuthorizationStatus == 'approved'
+                && incoming().recipientChildConsent == 'accepted'
+                && incoming().childDeclined == false
+                && incoming().requesterChildWithdrawn == false
+                && incoming().blocked == false
+              )
+            )
+            && (
+              // Requester household can approve its adult side, withdraw pending request, end active friendship, or block
+              (
+                existing().requesterAdultUid == request.auth.uid
+                && incoming().recipientAdultApproved == existing().recipientAdultApproved
+                && incoming().recipientChildConsent == existingChildConsent(existing())
+                && incoming().childDeclined == existing().childDeclined
+                && incoming().status in ['pending', 'approved', 'declined', 'revoked', 'withdrawn', 'blocked']
+                && incoming().diff(existing()).affectedKeys().hasOnly(['requesterAdultApproved', 'adultAuthorizationStatus', 'recipientChildConsent', 'childDeclined', 'requesterChildWithdrawn', 'endedBy', 'blocked', 'status', 'updatedAt'])
+              )
+              // Recipient household can approve its adult side, record independent child accept/decline, end active friendship, or block
+              || (
+                existing().recipientAdultUid == request.auth.uid
+                && incoming().requesterAdultApproved == existing().requesterAdultApproved
+                && incoming().requesterChildWithdrawn == ('requesterChildWithdrawn' in existing() ? existing().requesterChildWithdrawn : false)
+                && incoming().status in ['pending', 'approved', 'declined', 'revoked', 'blocked']
+                && incoming().diff(existing()).affectedKeys().hasOnly(['recipientAdultApproved', 'adultAuthorizationStatus', 'recipientChildConsent', 'childDeclined', 'requesterChildWithdrawn', 'endedBy', 'blocked', 'status', 'updatedAt'])
+              )
+            )
+          )
+          // Allow blocking an already-declined/revoked/withdrawn request without reactivating it
+          || (
+            existing().status in ['declined', 'revoked', 'withdrawn']
+            && (existing().requesterAdultUid == request.auth.uid || existing().recipientAdultUid == request.auth.uid)
+            && incoming().status == 'blocked'
+            && incoming().blocked == true
+            && incoming().requesterAdultApproved == existing().requesterAdultApproved
+            && incoming().recipientAdultApproved == existing().recipientAdultApproved
+            && incoming().childDeclined == existing().childDeclined
+            && incoming().diff(existing()).affectedKeys().hasOnly(['adultAuthorizationStatus', 'recipientChildConsent', 'requesterChildWithdrawn', 'endedBy', 'blocked', 'status', 'updatedAt'])
+          )
+        );
+      allow delete: if isVerifiedUser() && isValidId(requestId) && (existing().requesterAdultUid == request.auth.uid || existing().recipientAdultUid == request.auth.uid || isAdmin());
+    }
+
+    // ---- 8. Adult Audit Events ----
+    match /auditEvents/{eventId} {
+      allow get: if isVerifiedUser() && isValidId(eventId) && (existing().ownerAdultUid == request.auth.uid || isAdmin());
+      allow list: if isVerifiedUser() && (resource.data.ownerAdultUid == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser()
+        && isValidId(eventId)
+        && isValidAuditEvent(incoming(), eventId)
+        && incoming().ownerAdultUid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow delete: if isVerifiedUser() && isValidId(eventId) && (existing().ownerAdultUid == request.auth.uid || isAdmin());
+    }
+
+    // ---- 9. Adult-Managed Curated Video Library (External URLs & Direct Uploads) ----
+    match /curatedMedia/{mediaId} {
+      allow get: if isVerifiedUser() && isValidId(mediaId) && (existing().ownerAdultUid == request.auth.uid || isAdmin());
+      allow list: if isVerifiedUser() && (resource.data.ownerAdultUid == request.auth.uid || isAdmin());
+      // Mandatory parent approval gate: new entries always start pending_approval and disabled.
+      allow create: if isVerifiedUser()
+        && isValidId(mediaId)
+        && isValidCuratedMedia(incoming(), mediaId)
+        && incoming().ownerAdultUid == request.auth.uid
+        && incoming().approvalStatus == 'pending_approval'
+        && incoming().enabled == false
+        && incoming().reviewerNote == ''
+        && incoming().reviewedAtMs == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(mediaId)
+        && isValidCuratedMedia(incoming(), mediaId)
+        && (existing().ownerAdultUid == request.auth.uid || isAdmin())
+        && incoming().ownerAdultUid == existing().ownerAdultUid
+        && incoming().familyId == existing().familyId
+        && incoming().sourceType == existingCuratedMediaSourceType(existing())
+        && incoming().platform == existing().platform
+        && incoming().platformVideoId == existing().platformVideoId
+        && incoming().embedUrl == existing().embedUrl
+        && incoming().embeddable == existing().embeddable
+        && (incoming().sourceType == 'direct_upload' || incoming().sourceUrl == existing().sourceUrl)
+        && incoming().mimeType == ('mimeType' in existing() ? existing().mimeType : '')
+        && incoming().fileName == ('fileName' in existing() ? existing().fileName : '')
+        && incoming().fileSizeBytes == ('fileSizeBytes' in existing() ? existing().fileSizeBytes : 0)
+        && incoming().durationSec == ('durationSec' in existing() ? existing().durationSec : 0)
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().approvalStatus == 'pending_approval'
+          || (incoming().reviewedAtMs > 0)
+        )
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'sourceType',
+          'sourceUrl',
+          'title',
+          'description',
+          'authorName',
+          'category',
+          'aspectRatio',
+          'mimeType',
+          'fileName',
+          'fileSizeBytes',
+          'durationSec',
+          'pinned',
+          'enabled',
+          'favorite',
+          'approvalStatus',
+          'reviewerNote',
+          'reviewedAtMs',
+          'updatedAt'
+        ]);
+      allow delete: if isVerifiedUser() && isValidId(mediaId) && (existing().ownerAdultUid == request.auth.uid || isAdmin());
+    }
+
+    // ---- 10. Supervised Media Comments (Authorized Circle Only) ----
+    match /mediaComments/{commentId} {
+      allow get: if isVerifiedUser() && isValidId(commentId) && (
+        isAdmin()
+        || existing().ownerAdultUid == request.auth.uid
+        || (request.auth.uid in existing().allowedAdultUids && existing().status == 'published')
+      );
+      allow list: if isVerifiedUser() && (
+        isAdmin()
+        || resource.data.ownerAdultUid == request.auth.uid
+        || request.auth.uid in resource.data.allowedAdultUids
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(commentId)
+        && isValidMediaComment(incoming(), commentId)
+        && incoming().ownerAdultUid == request.auth.uid
+        && request.auth.uid in incoming().allowedAdultUids
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(commentId)
+        && isValidMediaComment(incoming(), commentId)
+        && (existing().ownerAdultUid == request.auth.uid || isAdmin())
+        && incoming().ownerAdultUid == existing().ownerAdultUid
+        && incoming().familyId == existing().familyId
+        && incoming().mediaId == existing().mediaId
+        && incoming().authorChildId == existing().authorChildId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['text', 'status', 'moderationReason', 'moderationFlags', 'edited', 'updatedAt']);
+      allow delete: if isVerifiedUser() && isValidId(commentId) && (existing().ownerAdultUid == request.auth.uid || isAdmin());
+    }
+
+    // ---- 11. Private Adult Supervision Notifications ----
+    match /adultNotifications/{notificationId} {
+      allow get: if isVerifiedUser() && isValidId(notificationId) && (existing().ownerAdultUid == request.auth.uid || isAdmin());
+      allow list: if isVerifiedUser() && (resource.data.ownerAdultUid == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser()
+        && isValidId(notificationId)
+        && isValidAdultNotification(incoming(), notificationId)
+        && incoming().ownerAdultUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(notificationId)
+        && isValidAdultNotification(incoming(), notificationId)
+        && (existing().ownerAdultUid == request.auth.uid || isAdmin())
+        && incoming().ownerAdultUid == existing().ownerAdultUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['read', 'updatedAt']);
+      allow delete: if isVerifiedUser() && isValidId(notificationId) && (existing().ownerAdultUid == request.auth.uid || isAdmin());
+    }
+
+    // ---- 12. Adult Moderation Dictionary & Alert Preferences ----
+    match /moderationPolicies/{adultUid} {
+      allow get: if isVerifiedUser() && isValidId(adultUid) && (request.auth.uid == adultUid || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerifiedUser()
+        && isValidId(adultUid)
+        && isValidModerationPolicy(incoming(), adultUid)
+        && request.auth.uid == adultUid
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(adultUid)
+        && isValidModerationPolicy(incoming(), adultUid)
+        && (request.auth.uid == adultUid || isAdmin())
+        && incoming().ownerAdultUid == existing().ownerAdultUid
+        && incoming().updatedAt == request.time;
+      allow delete: if isVerifiedUser() && isValidId(adultUid) && (request.auth.uid == adultUid || isAdmin());
+    }
+
+    // ---- 13. Friend-to-Friend Video Shares (Household-Specific Approval) ----
+    match /sharedVideoShares/{shareId} {
+      allow get: if isVerifiedUser() && isValidId(shareId) && (
+        isAdmin()
+        || existing().recipientAdultUid == request.auth.uid
+        || existing().senderAdultUid == request.auth.uid
+      );
+      allow list: if isVerifiedUser() && (
+        isAdmin()
+        || resource.data.recipientAdultUid == request.auth.uid
+        || resource.data.senderAdultUid == request.auth.uid
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(shareId)
+        && isValidSharedVideoShare(incoming(), shareId)
+        && incoming().senderAdultUid == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().approvedMediaId == ''
+        && incoming().alreadyApprovedInHousehold == false
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isApprovedFriendPair(incoming().friendRequestId, incoming().senderAdultUid, incoming().recipientAdultUid);
+      allow update: if isVerifiedUser()
+        && isValidId(shareId)
+        && isValidSharedVideoShare(incoming(), shareId)
+        && (existing().recipientAdultUid == request.auth.uid || isAdmin())
+        && incoming().senderAdultUid == existing().senderAdultUid
+        && incoming().recipientAdultUid == existing().recipientAdultUid
+        && incoming().friendRequestId == existing().friendRequestId
+        && incoming().sourceUrl == existing().sourceUrl
+        && incoming().embedUrl == existing().embedUrl
+        && incoming().platform == existing().platform
+        && incoming().videoKey == existing().videoKey
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().status in ['approved', 'declined', 'revoked']
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'approvedMediaId', 'recipientFamilyId', 'alreadyApprovedInHousehold', 'updatedAt']);
+      allow delete: if isVerifiedUser() && isValidId(shareId) && (
+        existing().recipientAdultUid == request.auth.uid
+        || existing().senderAdultUid == request.auth.uid
+        || isAdmin()
+      );
+    }
+
+    // ---- 14. Child-Facing Friendly Notifications (Strictly Household-Isolated) ----
+    match /childNotifications/{notificationId} {
+      allow get: if isVerifiedUser() && isValidId(notificationId) && (existing().ownerAdultUid == request.auth.uid || isAdmin());
+      allow list: if isVerifiedUser() && (resource.data.ownerAdultUid == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser()
+        && isValidId(notificationId)
+        && isValidChildNotification(incoming(), notificationId)
+        && incoming().ownerAdultUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(notificationId)
+        && isValidChildNotification(incoming(), notificationId)
+        && (existing().ownerAdultUid == request.auth.uid || isAdmin())
+        && incoming().ownerAdultUid == existing().ownerAdultUid
+        && incoming().createdAt == existing().createdAt
+        && (!('storyId' in existing()) ? incoming().storyId == '' : incoming().storyId == existing().storyId)
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['read', 'storyId', 'updatedAt']);
+      allow delete: if isVerifiedUser() && isValidId(notificationId) && (existing().ownerAdultUid == request.auth.uid || isAdmin());
+    }
+
+    // ---- 15. Family-Approved 24h Friend Stories (Stage 1: Mandatory Creator Household Approval) ----
+    match /stories/{storyId} {
+      allow get: if isVerifiedUser() && isValidId(storyId) && (
+        isAdmin()
+        || isAuthorizedAdultForFamily(existing().familyId, existing().creatorAdultUid)
+        || (
+          request.auth.uid in existing().stage1ApprovedRecipientUids
+          && existing().creatorApprovalStatus == 'approved'
+          && existing().expiresAtMs > request.time.toMillis()
+        )
+      );
+      allow list: if isVerifiedUser() && (
+        isAdmin()
+        || resource.data.creatorAdultUid == request.auth.uid
+        || (
+          request.auth.uid in resource.data.stage1ApprovedRecipientUids
+          && resource.data.creatorApprovalStatus == 'approved'
+        )
+      );
+      // Fail-closed: EVERY new story MUST start pending_approval with empty recipient approval list.
+      allow create: if isVerifiedUser()
+        && isValidId(storyId)
+        && isValidFriendStory(incoming(), storyId)
+        && incoming().creatorAdultUid == request.auth.uid
+        && incoming().creatorApprovalStatus == 'pending_approval'
+        && incoming().stage1ApprovedRecipientUids.size() == 0
+        && incoming().reviewedByAdultUid == ''
+        && incoming().reviewedByAdultName == ''
+        && incoming().reviewerNote == ''
+        && incoming().reviewReasonCategory == ''
+        && incoming().reviewedAtMs == 0
+        && incoming().version == 1
+        && incoming().expiresAtMs > request.time.toMillis()
+        && incoming().expiresAtMs <= request.time.toMillis() + (7 * 24 * 60 * 60 * 1000)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(storyId)
+        && isValidFriendStory(incoming(), storyId)
+        && (isAuthorizedAdultForFamily(existing().familyId, existing().creatorAdultUid) || isAdmin())
+        && incoming().creatorAdultUid == existing().creatorAdultUid
+        && incoming().familyId == existing().familyId
+        && incoming().creatorChildId == existing().creatorChildId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          // Action 1: Edit & Resubmit — ALWAYS invalidates Stage 1 approval and clears approved recipients!
+          || (
+            incoming().creatorApprovalStatus == 'pending_approval'
+            && incoming().stage1ApprovedRecipientUids.size() == 0
+            && incoming().version == existingVersion(existing()) + 1
+            && incoming().reviewedByAdultUid == ''
+            && incoming().reviewedByAdultName == ''
+            && incoming().reviewerNote == ''
+            && incoming().reviewReasonCategory == ''
+            && incoming().reviewedAtMs == 0
+            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'textContent', 'bgColor', 'textColor', 'mediaDataUrl', 'localMediaCreationId', 'mediaMimeType', 'durationSec', 'targetFriendRequestIds', 'targetRecipientAdultUids', 'stage1ApprovedRecipientUids', 'creatorApprovalStatus', 'keepPrivateCopy', 'version', 'expiresAtMs', 'reviewedByAdultUid', 'reviewedByAdultName', 'reviewerNote', 'reviewReasonCategory', 'reviewedAtMs', 'updatedAt'])
+          )
+          // Action 2: Authorized Adult Stage 1 Review (Approve / Reject / Request Changes / Revoke; approved docs clear private rejection notes)
+          || (
+            incoming().creatorApprovalStatus in ['approved', 'rejected', 'changes_requested', 'revoked', 'pending_approval']
+            && incoming().reviewedByAdultUid == request.auth.uid
+            && incoming().reviewedAtMs > 0
+            && incoming().version == existingVersion(existing())
+            && (incoming().creatorApprovalStatus == 'approved' || incoming().stage1ApprovedRecipientUids.size() == 0)
+            && (incoming().creatorApprovalStatus != 'approved' || (incoming().reviewerNote == '' && incoming().reviewReasonCategory == ''))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['creatorApprovalStatus', 'stage1ApprovedRecipientUids', 'reviewerNote', 'reviewReasonCategory', 'reviewedByAdultUid', 'reviewedByAdultName', 'reviewedAtMs', 'version', 'updatedAt'])
+          )
+        );
+      allow delete: if isVerifiedUser() && isValidId(storyId) && (
+        isAuthorizedAdultForFamily(existing().familyId, existing().creatorAdultUid) || isAdmin()
+      );
+    }
+
+    // ---- 16. Story Deliveries (Stage 2: Per-Household Independent Approval) ----
+    match /storyDeliveries/{deliveryId} {
+      allow get: if isVerifiedUser() && isValidDeliveryId(deliveryId) && (
+        isAdmin()
+        || existing().senderAdultUid == request.auth.uid
+        || existing().recipientAdultUid == request.auth.uid
+      );
+      allow list: if isVerifiedUser() && (
+        isAdmin()
+        || resource.data.senderAdultUid == request.auth.uid
+        || resource.data.recipientAdultUid == request.auth.uid
+      );
+      allow create: if isVerifiedUser()
+        && isValidDeliveryId(deliveryId)
+        && isValidStoryDelivery(incoming(), deliveryId)
+        && incoming().senderAdultUid == request.auth.uid
+        && incoming().status in ['pending_approval', 'pending']
+        && incoming().creatorRevoked == false
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isApprovedFriendPair(incoming().friendRequestId, incoming().senderAdultUid, incoming().recipientAdultUid)
+        && exists(/databases/$(database)/documents/stories/$(incoming().storyId))
+        && get(/databases/$(database)/documents/stories/$(incoming().storyId)).data.creatorAdultUid == request.auth.uid
+        && get(/databases/$(database)/documents/stories/$(incoming().storyId)).data.creatorApprovalStatus == 'approved';
+      allow update: if isVerifiedUser()
+        && isValidDeliveryId(deliveryId)
+        && isValidStoryDelivery(incoming(), deliveryId)
+        && incoming().senderAdultUid == existing().senderAdultUid
+        && incoming().recipientAdultUid == existing().recipientAdultUid
+        && incoming().storyId == existing().storyId
+        && incoming().friendRequestId == existing().friendRequestId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            existing().recipientAdultUid == request.auth.uid
+            && incoming().creatorRevoked == existing().creatorRevoked
+            && incoming().storyVersion == existing().storyVersion
+            && incoming().status in ['approved', 'rejected', 'declined', 'revoked']
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'recipientFamilyId', 'updatedAt'])
+          )
+          || (
+            existing().senderAdultUid == request.auth.uid
+            && incoming().status in ['pending_approval', 'pending', 'revoked']
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'creatorRevoked', 'storyVersion', 'storyTitle', 'storyFormat', 'expiresAtMs', 'updatedAt'])
+          )
+        );
+      allow delete: if isVerifiedUser() && isValidDeliveryId(deliveryId) && (
+        existing().senderAdultUid == request.auth.uid
+        || existing().recipientAdultUid == request.auth.uid
+        || isAdmin()
+      );
+    }
+
+    // ---- 17. Immutable Parental Approval History ----
+    match /approvalHistory/{entryId} {
+      allow get: if isVerifiedUser() && isValidId(entryId) && (
+        isAdmin() || isAuthorizedAdultForFamily(existing().familyId, existing().ownerAdultUid)
+      );
+      allow list: if isVerifiedUser() && (
+        isAdmin() || resource.data.ownerAdultUid == request.auth.uid
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(entryId)
+        && isValidApprovalHistoryEntry(incoming(), entryId)
+        && incoming().ownerAdultUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && (
+          (incoming().action in ['submitted', 'resubmitted', 'withdrawn'] && incoming().reasonCategory == '' && incoming().reviewerAdultUid == '')
+          || (incoming().action in ['approved', 'rejected', 'changes_requested', 'revoked'] && incoming().reviewerAdultUid == request.auth.uid)
+        );
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    // ---- 18. Household-Scoped Blocked Accounts ----
+    match /blockedAccounts/{blockId} {
+      allow get: if isVerifiedUser() && isValidId(blockId) && (
+        isAdmin() || isAuthorizedAdultForFamily(existing().familyId, existing().ownerAdultUid)
+      );
+      allow list: if isVerifiedUser() && (
+        isAdmin() || resource.data.ownerAdultUid == request.auth.uid
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(blockId)
+        && isValidBlockedAccount(incoming(), blockId)
+        && incoming().ownerAdultUid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isVerifiedUser() && isValidId(blockId) && (
+        isAdmin() || isAuthorizedAdultForFamily(existing().familyId, existing().ownerAdultUid)
+      );
+    }
+
+    // ---- 19. Private Per-Child Accessibility & Reading Preferences (Strictly Household-Isolated) ----
+    // Never readable by friends, other households, or unauthenticated users.
+    match /accessibilityPreferences/{childId} {
+      allow get: if isVerifiedUser() && isValidId(childId) && (
+        isAdmin() || isAuthorizedAdultForFamily(existing().familyId, existing().ownerAdultUid)
+      );
+      allow list: if isVerifiedUser() && (
+        isAdmin() || resource.data.ownerAdultUid == request.auth.uid
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(childId)
+        && isValidChildAccessibilityPrefs(incoming(), childId)
+        && incoming().ownerAdultUid == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(childId)
+        && isValidChildAccessibilityPrefs(incoming(), childId)
+        && (isAdmin() || isAuthorizedAdultForFamily(existing().familyId, existing().ownerAdultUid))
+        && incoming().childId == existing().childId
+        && incoming().ownerAdultUid == existing().ownerAdultUid
+        && incoming().familyId == existing().familyId
+        && incoming().updatedAt == request.time;
+      allow delete: if isVerifiedUser() && isValidId(childId) && (
+        isAdmin() || isAuthorizedAdultForFamily(existing().familyId, existing().ownerAdultUid)
+      );
+    }
+  }
+}
